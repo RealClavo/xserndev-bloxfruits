@@ -366,6 +366,11 @@ local function tween(target, speedCap, high)
     if typeof(target) == "Instance" then target = target.Position end
     if h then h.Sit = false end
     local pos = target + Vector3.new(0, high or 0, 0)
+    -- sea modes: never tween to a point under the surface (diving fish, sea beasts below water)
+    if (F.AutoSeaEvent or F.AutoLeviathanOnly or F.AutoFrozenDim or F.AutoRetrieveHeart) and X.seaY then
+        local floor = X.seaY() + (S.SeaHoverHeight or 14)
+        if pos.Y < floor then pos = Vector3.new(pos.X, floor, pos.Z) end
+    end
     local rot = r.CFrame - r.Position
     local final = CFrame.new(pos) * rot
     local d = (r.Position - final.Position).Magnitude
@@ -865,6 +870,32 @@ end
 X.aboveWater = function(pos)
     local minY = X.seaY() + (S.SeaHoverHeight or 14)
     return Vector3.new(pos.X, math.max(pos.Y, minY), pos.Z)
+end
+-- SEA FLOOR GUARD: every frame while a sea mode runs and you are NOT seated in a boat, the player can never be
+-- below the surface. Catches dash/lunge skills, gravity between ticks and tweens that aim at diving fish.
+-- X._seaHover (+ X._seaHoverAt) = current fish-fight hover point: held every frame instead of every loop tick.
+do
+    local lastWarn = 0
+    trackConn(RunService.Heartbeat:Connect(function()
+        if X.Killed then return end
+        if not (F.AutoSeaEvent or F.AutoLeviathanOnly or F.AutoFrozenDim or F.AutoRetrieveHeart) then X._seaHover = nil return end
+        local c = LP.Character; local r = c and c:FindFirstChild("HumanoidRootPart"); local h = c and c:FindFirstChildOfClass("Humanoid")
+        if not r or not h or h.Health <= 0 or h.SeatPart then return end
+        local sy = X.seaY()
+        local hoverY = sy + (S.SeaHoverHeight or 14)
+        -- hold the fight hover point (fresh within 0.6 s)
+        if X._seaHover and tick() - (X._seaHoverAt or 0) < 0.6 then
+            r.CFrame = CFrame.new(X._seaHover) * (r.CFrame - r.Position)
+            r.AssemblyLinearVelocity = Vector3.zero
+            return
+        end
+        if r.Position.Y < sy + 4 then
+            r.CFrame = CFrame.new(r.Position.X, hoverY, r.Position.Z) * (r.CFrame - r.Position)
+            local v = r.AssemblyLinearVelocity
+            r.AssemblyLinearVelocity = Vector3.new(v.X, math.max(v.Y, 0), v.Z)
+            if tick() - lastWarn > 3 then lastWarn = tick(); dbg("sea", string.format("FLOOR GUARD: pulled player up from Y=%.0f (sea %.0f)", r.Position.Y, sy), true) end
+        end
+    end))
 end
 -- U31 sea beast (redesigned): structure not in dump (folder empty) -> accept every layout + log it once
 local function sbHealth(v)
@@ -2392,9 +2423,11 @@ local function autoSeaEvent()
                     local _, myR = getChar()
                     local flat = myR and (Vector3.new(myR.Position.X, 0, myR.Position.Z) - Vector3.new(tr.Position.X, 0, tr.Position.Z)).Magnitude or math.huge
                     if flat > 25 then
+                        X._seaHover = nil
                         tween(hover, S.TweenSpeed or 170)
                     elseif myR then
                         stopTween()
+                        X._seaHover = hover; X._seaHoverAt = tick()  -- floor guard holds this every frame
                         pcall(function() myR.CFrame = CFrame.new(hover); myR.AssemblyLinearVelocity = Vector3.zero end)
                     end
                     if flat <= 60 then
