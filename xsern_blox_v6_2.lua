@@ -2534,6 +2534,8 @@ local function hookInputModule()
                         dbg("sail", ("OBSTACLE ahead %.0f studs -> turn %s (L%.0f/R%.0f)"):format(ahead, side < 0 and "left" or "right", left, right), true)
                         return side * math.rad(80), true  -- hard turn (full rudder)
                     end
+                    -- ROUTE (v6.10): hull casts + rock boxes (below) feed a turning-circle route: only paths the boat can
+                    -- really sail (measured turn rate) and that stay clear for 3 s of travel are ever chosen.
                     -- RAY ROUTE (v6.8): what the boat can see within 500 studs decides where it goes.
                     --  * 72 headings (5°): a box as wide as the hull (+6 studs each side) is shape-cast (Blockcast) along
                     --    each heading at the waterline, so a heading only counts as open if the whole hull fits
@@ -2659,119 +2661,181 @@ local function hookInputModule()
                             end
                             return best
                         end
-                        -- SCAN + ROUTE SEARCH every 0.12 s; the chosen heading is held in between
-                        if now - P.at > 0.12 or not P.choice then
+                        -- TURN RATE (measured): yaw change per second per unit of steer we sent last frame. The route
+                        -- below only uses turns the boat can really make at this speed (log 21:16:22: a -21° turn 266
+                        -- studs before a rock at 150 studs/s was not possible -> hit).
+                        local yaw = math.atan2(flat.Z, flat.X)
+                        do
+                            if P.lastYaw and P.lastS and P.lastYawT and spd > 40 then
+                                local dtY = now - P.lastYawT
+                                if dtY > 0.03 and dtY < 0.5 and math.abs(P.lastS) >= 0.3 then
+                                    local dy = (yaw - P.lastYaw + math.pi) % (2 * math.pi) - math.pi
+                                    local k = (dy / dtY) / P.lastS
+                                    if math.abs(k) < 4 then
+                                        P.kTurn = P.kTurn and (P.kTurn * 0.85 + k * 0.15) or k
+                                        P.kSamples = (P.kSamples or 0) + 1
+                                        -- remembered across re-executes: the next run starts calibrated
+                                        if P.kSamples >= 8 then
+                                            getgenv().xSern_turnK = getgenv().xSern_turnK or {}
+                                            getgenv().xSern_turnK[b.Name] = P.kTurn
+                                        end
+                                    end
+                                end
+                            end
+                            P.lastYaw, P.lastYawT = yaw, now
+                        end
+                        -- per boat type (a Guardian turns differently from a Brigade); a new boat model resets the estimate
+                        if P.kBoat ~= b.Name then P.kBoat, P.kTurn, P.kSamples = b.Name, nil, 0 end
+                        if not P.kTurn and getgenv().xSern_turnK and getgenv().xSern_turnK[b.Name] then P.kTurn, P.kSamples = getgenv().xSern_turnK[b.Name], 8 end
+                        local kT = P.kTurn
+                        if not kT or (P.kSamples or 0) < 8 or math.abs(kT) < 0.1 then kT = 0.5 end  -- uncalibrated: 29°/s, sign +
+                        local turnSign = kT >= 0 and 1 or -1
+                        local yawMax = math.clamp(math.abs(kT) * 0.85, 0.12, 2.5)  -- 15 % safety on the measured rate
+                        if (P.kLogAt or 0) + 15 < now and (P.kSamples or 0) >= 8 then
+                            P.kLogAt = now
+                            dbg("sail", string.format("TURN RATE measured: full rudder = %.0f°/s (%d samples, sign %+d) -> turning circle %.0f studs at %.0f studs/s",
+                                math.deg(math.abs(P.kTurn)), P.kSamples, turnSign, spd / math.max(math.abs(P.kTurn), 0.05), spd), true)
+                        end
+                        -- SCAN (72 hull casts) + LOCAL ROCK FIELD + ROUTE every 0.12 s; the chosen rudder is held in between
+                        if now - P.at > 0.12 or P.steerS == nil then
                             P.at = now
-                            for i = 1, N do P.clear[i] = math.max(cast(cur, dirOf(i), LEN, 50) - halfLen, 0) end
+                            P.clearRaw = P.clearRaw or {}
+                            for i = 1, N do
+                                local cr = cast(cur, dirOf(i), LEN, 50)
+                                P.clearRaw[i] = cr
+                                P.clear[i] = math.max(cr - halfLen, 0)
+                            end
+                            -- local rock distance field: 1100 x 1100 studs, 10-stud cells, exact distance to every rock
+                            -- footprint (rebuilt every 0.5 s around the boat)
+                            local LC, LG = 10, 110
+                            if now - (P.lfAt or 0) > 0.5 or not P.lf then
+                                P.lfAt = now
+                                local ox, oz = cur.X - LC * LG / 2, cur.Z - LC * LG / 2
+                                local CAP = 120
+                                local f = table.create(LG * LG, CAP)
+                                for _, rk in P.rocks do
+                                    local reach = CAP + rk.r
+                                    if math.abs(rk.x - cur.X) < LC * LG / 2 + reach and math.abs(rk.z - cur.Z) < LC * LG / 2 + reach then
+                                        local ext = math.abs(rk.a1x) * rk.e1 + math.abs(rk.a2x) * rk.e2 + CAP
+                                        local ezt = math.abs(rk.a1z) * rk.e1 + math.abs(rk.a2z) * rk.e2 + CAP
+                                        local gx0, gx1 = math.max(0, math.floor((rk.x - ext - ox) / LC)), math.min(LG - 1, math.floor((rk.x + ext - ox) / LC))
+                                        local gz0, gz1 = math.max(0, math.floor((rk.z - ezt - oz) / LC)), math.min(LG - 1, math.floor((rk.z + ezt - oz) / LC))
+                                        for gz = gz0, gz1 do
+                                            local dz = oz + (gz + 0.5) * LC - rk.z
+                                            local row = gz * LG + 1
+                                            for gx = gx0, gx1 do
+                                                local dx = ox + (gx + 0.5) * LC - rk.x
+                                                local q1 = math.abs(dx * rk.a1x + dz * rk.a1z) - rk.e1
+                                                local q2 = math.abs(dx * rk.a2x + dz * rk.a2z) - rk.e2
+                                                local d
+                                                if q1 <= 0 and q2 <= 0 then d = math.max(q1, q2)
+                                                else d = math.sqrt(math.max(q1, 0) ^ 2 + math.max(q2, 0) ^ 2) end
+                                                local i = row + gx
+                                                if d < f[i] then f[i] = d end
+                                            end
+                                        end
+                                    end
+                                end
+                                P.lf, P.lfOx, P.lfOz = f, ox, oz
+                            end
+                            local lf, lox, loz = P.lf, P.lfOx, P.lfOz
+                            local function rockGap(x, z)
+                                local gx, gz = math.floor((x - lox) / LC), math.floor((z - loz) / LC)
+                                if gx < 0 or gz < 0 or gx >= LG or gz >= LG then return 120 end
+                                return lf[gz * LG + gx + 1] - LC * 0.71  -- cell centre -> worst case inside the cell
+                            end
+                            -- free space from the hull casts (islands, terrain, anything casts hit) as a polar map
+                            local function castGap(x, z)
+                                local dx, dz = x - cur.X, z - cur.Z
+                                local r = math.sqrt(dx * dx + dz * dz)
+                                if r < 5 then return 120 end
+                                local a = math.atan2(dz, dx); if a < 0 then a += math.pi * 2 end
+                                local i = math.floor(a / (math.pi * 2) * N + 0.5) % N + 1
+                                local m = math.min(P.clearRaw[i], P.clearRaw[(i - 2) % N + 1], P.clearRaw[i % N + 1])
+                                if m >= LEN - 1 then return 120 end
+                                return m - r
+                            end
+                            -- goal: 500 studs along the grid route (far islands) or the target itself
                             local goal = effTargetVec
                             if X.planner then
                                 X.planner.req = {T = effTargetVec, at = now}
                                 local gp = X.planner.goalPoint(cur, effTargetVec, LEN)
                                 if gp then goal = gp end
                             end
-                            local c0 = Vector3.new(cur.X, 0, cur.Z)
-                            local g0 = Vector3.new(goal.X, 0, goal.Z)
-                            local gDist = (g0 - c0).Magnitude
-                            local need = math.clamp(spd * 2, 100, LEN - halfLen)       -- first leg open ~2 s ahead
-                            local turnNeed = math.clamp(spd * 0.8, 40, 200)             -- bow sweep while turning
-                            local prev = P.prevDir or flat
-                            local cur0 = idxOf(flat)
-                            local function sweepMin(i)
-                                local diff = (i - cur0 + N / 2) % N - N / 2
-                                local m, k, st = LEN, cur0, diff >= 0 and 1 or -1
-                                for _ = 1, math.abs(diff) do k = (k - 1 + st) % N + 1; m = math.min(m, P.clear[k]) end
-                                return m
-                            end
-                            local function turnCost(d) return angBetween(d, flat) * 80 + angBetween(d, prev) * 60 end
-                            local bestF, bestDir, bestDesc = nil, nil, nil
-                            local function offer(f, d, desc) if not bestF or f < bestF then bestF, bestDir, bestDesc = f, d, desc end end
-                            -- (A) straight at the goal
-                            local directOK = false
-                            if gDist > 1 then
-                                local dG = (g0 - c0).Unit
-                                local L = math.min(gDist, LEN)
-                                local cl = cast(cur, dG, L, 50)
-                                local iG = idxOf(dG)
-                                if cl >= L - 1 and sweepMin(iG) >= math.min(turnNeed, gDist) then
-                                    directOK = true
-                                    offer(gDist + turnCost(dG), dG, "direct")
+                            local gx0, gz0 = goal.X, goal.Z
+                            -- ROUTE: simulate the paths the boat can really sail - rudder s held for tTurn seconds, then
+                            -- straight - for 3 s of travel (200..480 studs). A path counts only if the hull (beam + 6
+                            -- studs) stays clear of every rock and every cast hit along it, bow included.
+                            local v = math.max(spd, 60)
+                            local H = math.clamp(v * 3, 200, 480)
+                            local STEP = 20
+                            local dtS = STEP / v
+                            local beam = hullHalf + 6
+                            local bow = halfLen * 0.8
+                            local prevS = P.steerS or 0
+                            local best, bestF
+                            local longest, longestD
+                            local feasible = 0
+                            local function simulate(s, tTurn)
+                                local x, z, yw, t, d = cur.X, cur.Z, yaw, 0, 0
+                                local minGap = 120
+                                while d < H do
+                                    if t < tTurn then yw += turnSign * s * yawMax * dtS end
+                                    local cx, cz = math.cos(yw), math.sin(yw)
+                                    x += cx * STEP; z += cz * STEP; d += STEP; t += dtS
+                                    local bx, bz = x + cx * bow, z + cz * bow
+                                    local g = math.min(rockGap(x, z), rockGap(bx, bz)) - beam
+                                    local cg = math.min(castGap(x, z), castGap(bx, bz)) - halfLen * 0.2
+                                    if cg < g then g = cg end
+                                    if g < 0 then return x, z, yw, d, minGap end  -- hit at distance d
+                                    if g < minGap then minGap = g end
                                 end
+                                return x, z, yw, nil, minGap
                             end
-                            -- (B) one straight leg along every open heading
-                            local open = 0
-                            for i = 1, N do
-                                local c = P.clear[i]
-                                if c >= need or c + halfLen >= gDist then
-                                    open += 1
-                                    local d = dirOf(i)
-                                    local reach = math.min(c + halfLen, LEN)
-                                    local e1 = c0 + d * reach
-                                    local f = reach + (g0 - e1).Magnitude + turnCost(d)
-                                    if reach < LEN - 1 and reach < gDist then f += 300 end      -- leg ends at an obstacle
-                                    if sweepMin(i) < turnNeed then f += 2000 end                 -- bow would hit while turning
-                                    offer(f, d, string.format("leg %d°", math.floor((i - 1) * 360 / N)))
-                                end
-                            end
-                            -- (C) two legs: out along an open heading, then straight to the goal (only if direct is blocked)
-                            if not directOK then
-                                for i = 1, N, 2 do
-                                    local c = P.clear[i]
-                                    if c >= need then
-                                        local d = dirOf(i)
-                                        local swPen = sweepMin(i) < turnNeed and 2000 or 0
-                                        for _, d1 in {120, 240, 360} do
-                                            if d1 <= c + halfLen - 40 then
-                                                local p = c0 + d * d1
-                                                local v2 = g0 - p
-                                                local L2 = math.min(v2.Magnitude, LEN)
-                                                if L2 > 1 then
-                                                    local u2 = v2.Unit
-                                                    local c2 = cast(p, u2, L2, 100)
-                                                    local e2 = p + u2 * c2
-                                                    local f = d1 + c2 + (g0 - e2).Magnitude + turnCost(d) + swPen
-                                                    if c2 < L2 - 1 then f += 300 end
-                                                    -- the corner itself costs a little (the boat has to turn there)
-                                                    f += angBetween(d, u2) * 30
-                                                    offer(f, d, string.format("2 legs %d° %d studs then goal", math.floor((i - 1) * 360 / N), d1))
-                                                end
-                                            end
-                                        end
+                            for _, s in {-1, -0.7, -0.45, -0.25, -0.1, 0, 0.1, 0.25, 0.45, 0.7, 1} do
+                                for _, tTurn in (s == 0 and {0} or {0.5, 1.2, 2.5, 99}) do
+                                    local ex, ez, ey, hitD, minGap = simulate(s, tTurn)
+                                    if hitD then
+                                        if not longestD or hitD > longestD then longestD, longest = hitD, s end
+                                    else
+                                        feasible += 1
+                                        local gdx, gdz = gx0 - ex, gz0 - ez
+                                        local gd = math.sqrt(gdx * gdx + gdz * gdz)
+                                        local endAng = 0
+                                        if gd > 1 then endAng = math.acos(math.clamp((math.cos(ey) * gdx + math.sin(ey) * gdz) / gd, -1, 1)) end
+                                        local f = gd + endAng * 70
+                                              + math.max(0, 40 - minGap) * 4       -- keep ~40 studs from rocks when possible
+                                              + math.abs(s - prevS) * 25            -- no rudder flip-flop
+                                              + math.abs(s) * math.min(tTurn, 3) * 5
+                                        if not bestF or f < bestF then bestF, best = f, s end
                                     end
                                 end
                             end
-                            if not bestDir then
-                                -- boxed in: most open heading
-                                local bc, bi
-                                for i = 1, N do if not bc or P.clear[i] > bc then bc, bi = P.clear[i], i end end
-                                bestDir, bestDesc = dirOf(bi), "boxed in -> most open"
-                            end
-                            P.choice, P.desc, P.open, P.need, P.boxed = bestDir, bestDesc, open, need, open == 0
-                            P.goalDist = gDist
-                        end
-                        local chosen = P.choice
-                        P.prevDir = chosen
-                        local front = P.clear[idxOf(flat)] or LEN
-                        local cross = flat.X * chosen.Z - flat.Z * chosen.X
-                        local ang = math.atan2(cross, flat:Dot(chosen))
-                        -- big turns: commit to ONE side for 2 s (no flip-flop around 180°)
-                        if math.abs(ang) > math.rad(90) then
-                            if P.turnSide and now - (P.turnAt or 0) < 2 then
-                                ang = P.turnSide * math.abs(ang)
+                            if best then
+                                P.steerS, P.boxed = best, false
+                                P.desc = string.format("rudder %+.2f (%d/%d paths clear for %.0f studs)", best, feasible, 41, H)
                             else
-                                P.turnSide, P.turnAt = (ang >= 0 and 1 or -1), now
+                                -- no path clear at this speed: the one that gets furthest, and coast (less speed = tighter turn)
+                                P.steerS, P.boxed = longest or 0, true
+                                P.desc = string.format("NO clear path in %.0f studs -> rudder %+.2f (gets %.0f studs), coasting", H, longest or 0, longestD or 0)
                             end
+                            P.open, P.need = feasible, H
+                            P.goalDist = math.sqrt((gx0 - cur.X) ^ 2 + (gz0 - cur.Z) ^ 2)
                         end
-                        -- full throttle; only when NO heading is open for ~2 s of travel the boat coasts (60), and a bow
-                        -- that touches something backs straight off (with hysteresis)
-                        local thr = P.boxed and 60 or 127
+                        local front = P.clear[idxOf(flat)] or LEN
+                        local s = P.steerS or 0
+                        P.lastS = s
+                        local ang = s * math.pi / 4  -- computeAxes turns this into steer = s * 127
+                        -- full throttle while a clear path exists; coast when none does; back off when the bow touches
+                        local thr = P.boxed and 0 or 127
                         if front < 25 and not P.revUntil then P.revUntil = now + 3 end
                         if P.revUntil then
-                            if now < P.revUntil and front < 90 then thr = -127 else P.revUntil = nil end
+                            if now < P.revUntil and front < 90 then thr = -127; ang = 0; P.lastS = 0 else P.revUntil = nil end
                         end
                         if (X._pathLog or 0) + 2 < now then
                             X._pathLog = now
-                            dbg("sail", string.format("RAY route=%s | goal %.0f studs | open %d/%d (need %.0f) front=%.0f spd=%.0f rocks=%d -> turn %.0f° thr=%d",
-                                tostring(P.desc), P.goalDist or 0, P.open or 0, N, P.need or 0, front, spd, #P.rocks, math.deg(ang), thr), true)
+                            dbg("sail", string.format("ROUTE %s | goal %.0f studs | front=%.0f spd=%.0f rocks=%d turn=%.0f°/s -> thr=%d",
+                                tostring(P.desc), P.goalDist or 0, front, spd, #P.rocks, math.deg(yawMax / 0.85), thr), true)
                         end
                         BoatHack._ahead, BoatHack._block = front, P.need
                         return ang, thr
