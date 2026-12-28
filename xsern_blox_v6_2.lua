@@ -2008,16 +2008,26 @@ local function hookInputModule()
                             -- dead end: take the MOST open heading and back off if the bow is boxed in
                             local bc
                             for i = 1, N do local c = safeClear(i); if not bc or c > bc then bc, bestI = c, i end end
-                            thr = front < 60 and -80 or 50
+                            thr = front < 60 and -127 or 100
                         end
                         local chosen = dirOf(bestI)
                         P.prevDir = chosen
                         local cross = flat.X * chosen.Z - flat.Z * chosen.X
                         local ang = math.atan2(cross, flat:Dot(chosen))
+                        -- big turns: commit to ONE side for 2 s (log showed +130° / -125° flip-flop around 180°)
+                        if math.abs(ang) > math.rad(90) then
+                            if P.turnSide and tick() - (P.turnAt or 0) < 2 then
+                                ang = P.turnSide * math.abs(ang)
+                            else
+                                P.turnSide, P.turnAt = (ang >= 0 and 1 or -1), tick()
+                            end
+                        end
+                        -- the boat only turns while it has way on: low throttle (45) made it stand still with full
+                        -- rudder in open water (log: open 24/24, front 700, thr 45, look unchanged for 15 s)
                         if thr > 0 then
-                            if front < 35 then thr = -80                      -- bow against a rock: back straight off
-                            elseif math.abs(ang) > math.rad(100) then thr = 45 -- tight turn: slow so it can pivot
-                            elseif front < need * 0.6 then thr = 80 end
+                            if front < 35 then thr = -127                     -- bow against a rock: back straight off
+                            elseif front < need * 0.6 then thr = 100
+                            else thr = 127 end
                         end
                         if (X._pathLog or 0) + 2 < tick() then
                             X._pathLog = tick()
@@ -4206,6 +4216,10 @@ do
                     local old = X._stuckSamples[1]
                     local moved = old and (pos - old.p).Magnitude or 999
                     local escaping = (X._escapeUntil or 0) > tick() or (X._reverseUntil or 0) > tick()
+                    -- a boat that stands still because we're fighting or not at the helm isn't stuck
+                    local _, _, hh = getChar()
+                    local atHelm = hh and hh.SeatPart ~= nil
+                    if tick() - (X._seaFightAt or 0) < 5 or not atHelm then X._stuckSamples = {}; old = nil end
                     if old and tick() - old.t >= 2.8 and moved < 40 and not escaping then
                         X._stuckCount = (X._stuckCount or 0) + 1
                         local te = getgenv().xSern_tikiExit
