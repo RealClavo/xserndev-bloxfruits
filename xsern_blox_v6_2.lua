@@ -4357,6 +4357,11 @@ local Fluent = (function()
         return l
     end
 
+    local function tw(obj, t, props, style)
+        local ok, tn = pcall(function() return TS2:Create(obj, TweenInfo.new(t, style or Enum.EasingStyle.Quint, Enum.EasingDirection.Out), props) end)
+        if ok and tn then tn:Play() end
+        return tn
+    end
     local function seg(parent, cx, cy, len, rot, th, color, z)
         return new("Frame", {BackgroundColor3 = color, BorderSizePixel = 0, AnchorPoint = Vector2.new(0.5, 0.5),
             Position = UDim2.fromOffset(cx, cy), Size = UDim2.fromOffset(len, th or 2), Rotation = rot, ZIndex = z or 1, Parent = parent})
@@ -4376,15 +4381,33 @@ local Fluent = (function()
 
     function Lib:Notify(cfg)
         if not Lib._toasts then return end
-        local t = new("Frame", {BackgroundColor3 = C.bg, Size = UDim2.new(0, 260, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, Parent = Lib._toasts}, {
+        -- holder keeps the list layout stable while the card itself slides
+        local holder = new("Frame", {BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, ClipsDescendants = false, Parent = Lib._toasts})
+        local t = new("Frame", {BackgroundColor3 = C.bg, BorderSizePixel = 0, Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y,
+            Position = UDim2.new(0, 40, 0, 0), BackgroundTransparency = 1, ClipsDescendants = true, Parent = holder})
+        local st = stroke(t); st.Transparency = 1
+        local line = new("Frame", {BackgroundColor3 = C.accent, BorderSizePixel = 0, Size = UDim2.new(1, 0, 0, 2), BackgroundTransparency = 1, Parent = t})
+        local body = new("Frame", {BackgroundTransparency = 1, Position = UDim2.fromOffset(0, 2), Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, Parent = t}, {
             new("UIPadding", {PaddingTop = UDim.new(0, 8), PaddingBottom = UDim.new(0, 10), PaddingLeft = UDim.new(0, 10), PaddingRight = UDim.new(0, 10)}),
-            new("UIListLayout", {Padding = UDim.new(0, 3)}),
+            new("UIListLayout", {Padding = UDim.new(0, 3), SortOrder = Enum.SortOrder.LayoutOrder}),
         })
-        stroke(t)
-        new("Frame", {BackgroundColor3 = C.accent, BorderSizePixel = 0, Size = UDim2.new(1, 20, 0, 2), Position = UDim2.new(0, -10, 0, -8), Parent = t})
-        label(tostring(cfg.Title or ""), 13, C.text, FONT_B, {Parent = t})
-        label(tostring(cfg.Content or ""), 12, C.sub, FONT, {Parent = t, TextWrapped = true, AutomaticSize = Enum.AutomaticSize.Y, Size = UDim2.new(1, 0, 0, 0)})
-        task.delay(cfg.Duration or 4, function() if t.Parent then t:Destroy() end end)
+        local tl = label(tostring(cfg.Title or ""), 13, C.text, FONT_B, {Parent = body, LayoutOrder = 1, TextTransparency = 1})
+        local cl = label(tostring(cfg.Content or ""), 12, C.sub, FONT, {Parent = body, LayoutOrder = 2, TextWrapped = true, AutomaticSize = Enum.AutomaticSize.Y, Size = UDim2.new(1, 0, 0, 0), TextTransparency = 1})
+        -- timer bar shrinking along the bottom
+        local timer = new("Frame", {BackgroundColor3 = C.accent, BackgroundTransparency = 0.6, BorderSizePixel = 0, AnchorPoint = Vector2.new(0, 1), Position = UDim2.new(0, 0, 1, 0), Size = UDim2.new(1, 0, 0, 1), Parent = t})
+        local d = cfg.Duration or 4
+        tw(t, 0.35, {Position = UDim2.new(0, 0, 0, 0), BackgroundTransparency = 0})
+        tw(st, 0.35, {Transparency = 0}); tw(line, 0.35, {BackgroundTransparency = 0})
+        tw(tl, 0.35, {TextTransparency = 0}); tw(cl, 0.35, {TextTransparency = 0})
+        tw(timer, d, {Size = UDim2.new(0, 0, 0, 1)}, Enum.EasingStyle.Linear)
+        task.delay(d, function()
+            if not t.Parent then return end
+            tw(t, 0.3, {Position = UDim2.new(0, 40, 0, 0), BackgroundTransparency = 1})
+            tw(st, 0.3, {Transparency = 1}); tw(line, 0.3, {BackgroundTransparency = 1}); tw(timer, 0.3, {BackgroundTransparency = 1})
+            tw(tl, 0.3, {TextTransparency = 1}); tw(cl, 0.3, {TextTransparency = 1})
+            task.wait(0.32)
+            if holder.Parent then holder:Destroy() end
+        end)
     end
 
     function Lib:CreateWindow(cfg)
@@ -4436,27 +4459,48 @@ local Fluent = (function()
         local xicon = new("Frame", {BackgroundTransparency = 1, AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(0.5, 0, 0.5, -1), Size = UDim2.fromOffset(10, 10), ZIndex = 101, Parent = xtab})
         local xsegs = drawX(xicon, 10, C.accent, 102)
         local Window = {Tabs = {}, _gui = gui}
+        local scale = new("UIScale", {Scale = 1, Parent = main})
+        local shade = new("Frame", {BackgroundColor3 = C.bg, BackgroundTransparency = 1, BorderSizePixel = 0, Size = UDim2.new(1, 0, 1, 0), ZIndex = 90, Parent = main})
+        local animTok = 0
         local function setVisible(v)
-            main.Visible = v
+            animTok += 1
+            local tok = animTok
+            if v then
+                main.Visible = true
+                scale.Scale = 0.94; shade.BackgroundTransparency = 0
+                tw(scale, 0.25, {Scale = 1}, Enum.EasingStyle.Back)
+                tw(shade, 0.2, {BackgroundTransparency = 1})
+            else
+                tw(scale, 0.18, {Scale = 0.94})
+                tw(shade, 0.18, {BackgroundTransparency = 0})
+                task.delay(0.18, function() if animTok == tok then main.Visible = false end end)
+            end
             xline.Visible = not v
-            for _, sg in xsegs do sg.BackgroundColor3 = v and C.muted or C.accent end
+            for _, sg in xsegs do tw(sg, 0.2, {BackgroundColor3 = v and C.muted or C.accent}) end
         end
-        Window.Toggle = function() setVisible(not main.Visible) end
+        local shown = true
+        Window.Toggle = function() shown = not shown; setVisible(shown) end
+        xtab.MouseEnter:Connect(function() tw(xtab, 0.15, {BackgroundColor3 = C.row}) end)
+        xtab.MouseLeave:Connect(function() tw(xtab, 0.15, {BackgroundColor3 = C.bg}) end)
         xtab.MouseButton1Click:Connect(Window.Toggle)
         local key = cfg.MinimizeKey or Enum.KeyCode.Insert
         table.insert(Lib._conns, UIS2.InputBegan:Connect(function(i, gp)
             if i.KeyCode == key then Window.Toggle() end
         end))
-        setVisible(true)
+        main.Visible = true; xline.Visible = false
+        for _, sg in xsegs do sg.BackgroundColor3 = C.muted end
 
         local current
         local function selectTab(tab)
             for _, t in Window.Tabs do
-                t._page.Visible = (t == tab)
-                t._btn.TextColor3 = (t == tab) and C.text or C.muted
-                t._btnFrame.BackgroundTransparency = (t == tab) and 0 or 1
-                t._bar.Visible = (t == tab)
+                local on = (t == tab)
+                t._page.Visible = on
+                tw(t._btn, 0.2, {TextColor3 = on and C.text or C.muted})
+                tw(t._btnFrame, 0.2, {BackgroundTransparency = on and 0 or 1})
+                t._bar.Visible = true
+                tw(t._bar, 0.25, {Size = on and UDim2.new(0, 2, 1, 0) or UDim2.new(0, 2, 0, 0), Position = on and UDim2.new(0, 0, 0, 0) or UDim2.new(0, 0, 0.5, 0)})
             end
+            if tab._page then tab._page.CanvasPosition = Vector2.new() end
             current = tab
         end
 
@@ -4465,7 +4509,9 @@ local Fluent = (function()
             local btn = new("TextButton", {BackgroundColor3 = C.panel, BackgroundTransparency = 1, BorderSizePixel = 0, Size = UDim2.new(1, 0, 0, 28),
                 Text = "", AutoButtonColor = false, LayoutOrder = #Window.Tabs + 1, Parent = side})
             local tl = label(tcfg.Title or "Tab", 12, C.muted, FONT, {Parent = btn, Size = UDim2.new(1, -14, 1, 0), Position = UDim2.fromOffset(14, 0)})
-            tab._bar = new("Frame", {BackgroundColor3 = C.accent, BorderSizePixel = 0, Size = UDim2.new(0, 2, 1, 0), Visible = false, Parent = btn})
+            tab._bar = new("Frame", {BackgroundColor3 = C.accent, BorderSizePixel = 0, Size = UDim2.new(0, 2, 0, 0), Position = UDim2.new(0, 0, 0.5, 0), Parent = btn})
+            btn.MouseEnter:Connect(function() if current ~= tab then tw(tl, 0.15, {TextColor3 = C.sub}) end end)
+            btn.MouseLeave:Connect(function() if current ~= tab then tw(tl, 0.15, {TextColor3 = C.muted}) end end)
             tab._btn = tl
             btn.BackgroundTransparency = 1
             tab._btnFrame = btn
@@ -4479,11 +4525,7 @@ local Fluent = (function()
                 n += 1
                 return new("Frame", {BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, h or 24), LayoutOrder = n, Parent = page})
             end
-            btn.MouseButton1Click:Connect(function()
-                selectTab(tab)
-                -- fake the button highlight like the design: active row darker
-                for _, t in Window.Tabs do t._btnFrame.BackgroundTransparency = (t == tab) and 0 or 1 end
-            end)
+            btn.MouseButton1Click:Connect(function() selectTab(tab) end)
 
             function tab:AddParagraph(p)
                 local f = row(0); f.AutomaticSize = Enum.AutomaticSize.Y
@@ -4504,8 +4546,11 @@ local Fluent = (function()
                 local bt = new("TextButton", {BackgroundColor3 = C.box, BorderSizePixel = 0, Size = UDim2.new(1, 0, 1, 0), Text = "", AutoButtonColor = false, Parent = f})
                 stroke(bt)
                 label(b.Title or "Button", 12, C.sub, FONT, {Parent = bt, Size = UDim2.new(1, -16, 1, 0), Position = UDim2.fromOffset(8, 0)})
-                bt.MouseEnter:Connect(function() bt.BackgroundColor3 = C.row end)
-                bt.MouseLeave:Connect(function() bt.BackgroundColor3 = C.box end)
+                local bst = bt:FindFirstChildOfClass("UIStroke")
+                bt.MouseEnter:Connect(function() tw(bt, 0.15, {BackgroundColor3 = C.row}); if bst then tw(bst, 0.15, {Color = Color3.fromRGB(62, 62, 62)}) end end)
+                bt.MouseLeave:Connect(function() tw(bt, 0.15, {BackgroundColor3 = C.box}); if bst then tw(bst, 0.15, {Color = C.line}) end end)
+                bt.MouseButton1Down:Connect(function() if bst then tw(bst, 0.08, {Color = C.accent}) end end)
+                bt.MouseButton1Up:Connect(function() if bst then tw(bst, 0.3, {Color = C.line}) end end)
                 bt.MouseButton1Click:Connect(function() if b.Callback then task.spawn(b.Callback) end end)
                 return {Instance = f}
             end
@@ -4517,13 +4562,19 @@ local Fluent = (function()
                 local bx = new("Frame", {BackgroundColor3 = C.box, BorderSizePixel = 0, AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 0, 0.5, 0), Size = UDim2.fromOffset(12, 12), Parent = f})
                 local bs = stroke(bx)
                 local ck = new("Frame", {BackgroundTransparency = 1, Size = UDim2.fromOffset(12, 12), Parent = bx})
+                local ckScale = new("UIScale", {Scale = 0, Parent = ck})
                 drawCheck(ck, Color3.new(1, 1, 1), 3)
                 label(t.Title or id, 12, C.sub, FONT, {Parent = f, Size = UDim2.new(1, -22, 1, 0), Position = UDim2.fromOffset(22, 0), TextTruncate = Enum.TextTruncate.AtEnd})
+                local first = true
                 local function paint()
-                    bx.BackgroundColor3 = o.Value and C.accent or C.box
-                    bs.Color = o.Value and C.accent or Color3.fromRGB(58, 58, 58)
-                    ck.Visible = o.Value
+                    local d = first and 0 or 0.18
+                    first = false
+                    tw(bx, d, {BackgroundColor3 = o.Value and C.accent or C.box})
+                    tw(bs, d, {Color = o.Value and C.accent or Color3.fromRGB(58, 58, 58)})
+                    tw(ckScale, d + 0.05, {Scale = o.Value and 1 or 0}, Enum.EasingStyle.Back)
                 end
+                hit.MouseEnter:Connect(function() if not o.Value then tw(bs, 0.15, {Color = Color3.fromRGB(90, 90, 90)}) end end)
+                hit.MouseLeave:Connect(function() if not o.Value then tw(bs, 0.15, {Color = Color3.fromRGB(58, 58, 58)}) end end)
                 function o:SetValue(v) o.Value = v == true; paint(); if o._cb then task.spawn(o._cb, o.Value) end end
                 function o:OnChanged(fn) o._cb = fn; task.spawn(fn, o.Value); return o end
                 hit.MouseButton1Click:Connect(function() o:SetValue(not o.Value) end)
@@ -4541,20 +4592,24 @@ local Fluent = (function()
                 local bar = new("TextButton", {BackgroundColor3 = C.box, BorderSizePixel = 0, Position = UDim2.fromOffset(0, 22), Size = UDim2.new(1, 0, 0, 8), Text = "", AutoButtonColor = false, Parent = f})
                 stroke(bar)
                 local fill = new("Frame", {BackgroundColor3 = C.accent, BorderSizePixel = 0, Size = UDim2.new(0, 0, 1, 0), Parent = bar})
-                local function paint()
-                    local a = (max > min) and (o.Value - min) / (max - min) or 0
-                    fill.Size = UDim2.new(math.clamp(a, 0, 1), 0, 1, 0)
+                local knob = new("Frame", {BackgroundColor3 = C.text, BorderSizePixel = 0, AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(0, 0, 0.5, 0), Size = UDim2.fromOffset(4, 12), Parent = bar})
+                local function paint(fast)
+                    local a = math.clamp((max > min) and (o.Value - min) / (max - min) or 0, 0, 1)
+                    tw(fill, fast and 0.06 or 0.2, {Size = UDim2.new(a, 0, 1, 0)})
+                    tw(knob, fast and 0.06 or 0.2, {Position = UDim2.new(a, 0, 0.5, 0)})
                     val.Text = tostring(o.Value)
                 end
+                bar.MouseEnter:Connect(function() tw(knob, 0.15, {Size = UDim2.fromOffset(6, 14)}) end)
+                bar.MouseLeave:Connect(function() tw(knob, 0.15, {Size = UDim2.fromOffset(4, 12)}) end)
                 local function snap(v)
                     v = math.clamp(v, min, max)
                     local m = 10 ^ rnd
                     return math.floor(v * m + 0.5) / m
                 end
-                function o:SetValue(v) o.Value = snap(tonumber(v) or min); paint(); if o._cb then task.spawn(o._cb, o.Value) end end
+                function o:SetValue(v, fast) o.Value = snap(tonumber(v) or min); paint(fast); if o._cb then task.spawn(o._cb, o.Value) end end
                 function o:OnChanged(fn) o._cb = fn; task.spawn(fn, o.Value); return o end
                 local dragging = false
-                local function fromX(x) o:SetValue(min + (max - min) * math.clamp((x - bar.AbsolutePosition.X) / math.max(bar.AbsoluteSize.X, 1), 0, 1)) end
+                local function fromX(x) o:SetValue(min + (max - min) * math.clamp((x - bar.AbsolutePosition.X) / math.max(bar.AbsoluteSize.X, 1), 0, 1), true) end
                 bar.InputBegan:Connect(function(i) if i.UserInputType == Enum.UserInputType.MouseButton1 then dragging = true; fromX(i.Position.X) end end)
                 table.insert(Lib._conns, UIS2.InputChanged:Connect(function(i) if dragging and i.UserInputType == Enum.UserInputType.MouseMovement then fromX(i.Position.X) end end))
                 table.insert(Lib._conns, UIS2.InputEnded:Connect(function(i) if i.UserInputType == Enum.UserInputType.MouseButton1 then dragging = false end end))
@@ -4575,7 +4630,12 @@ local Fluent = (function()
                 local chev = new("Frame", {BackgroundTransparency = 1, AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(1, -16, 0.5, 0), Size = UDim2.fromOffset(10, 6), Parent = btn})
                 drawChevron(chev, C.muted)
                 local list
-                local function close() if list then list:Destroy(); list = nil end end
+                local function close()
+                    if not list then return end
+                    local l = list; list = nil
+                    tw(l, 0.12, {Size = UDim2.fromOffset(160, 0)})
+                    task.delay(0.13, function() if l.Parent then l:Destroy() end end)
+                end
                 local function paint() cur.Text = o.Value ~= nil and tostring(o.Value) or "—" end
                 function o:SetValue(v) o.Value = v; paint(); close(); if o._cb then task.spawn(o._cb, v) end end
                 function o:SetValues(vs) o.Values = vs or {}; close() end
@@ -4585,14 +4645,15 @@ local Fluent = (function()
                     local h = math.min(#o.Values, 7) * 20
                     list = new("ScrollingFrame", {BackgroundColor3 = C.panel, BorderSizePixel = 0, ZIndex = 50,
                         Position = UDim2.fromOffset(btn.AbsolutePosition.X, btn.AbsolutePosition.Y + 22 + (gui.IgnoreGuiInset and 0 or 0)),
-                        Size = UDim2.fromOffset(160, h), CanvasSize = UDim2.fromOffset(0, #o.Values * 20), ScrollBarThickness = 3, ScrollBarImageColor3 = C.line, Parent = gui},
+                        Size = UDim2.fromOffset(160, 0), ClipsDescendants = true, CanvasSize = UDim2.fromOffset(0, #o.Values * 20), ScrollBarThickness = 3, ScrollBarImageColor3 = C.line, Parent = gui},
                         {new("UIListLayout", {})})
                     stroke(list)
+                    tw(list, 0.18, {Size = UDim2.fromOffset(160, h)})
                     for _, v in o.Values do
                         local it = new("TextButton", {BackgroundColor3 = C.panel, BorderSizePixel = 0, Size = UDim2.new(1, 0, 0, 20), Text = "", ZIndex = 51, AutoButtonColor = false, Parent = list})
                         label(tostring(v), 11, v == o.Value and C.accent or C.sub, FONT, {Parent = it, ZIndex = 52, Size = UDim2.new(1, -12, 1, 0), Position = UDim2.fromOffset(6, 0), TextTruncate = Enum.TextTruncate.AtEnd})
-                        it.MouseEnter:Connect(function() it.BackgroundColor3 = C.row end)
-                        it.MouseLeave:Connect(function() it.BackgroundColor3 = C.panel end)
+                        it.MouseEnter:Connect(function() tw(it, 0.12, {BackgroundColor3 = C.row}) end)
+                        it.MouseLeave:Connect(function() tw(it, 0.12, {BackgroundColor3 = C.panel}) end)
                         it.MouseButton1Click:Connect(function() o:SetValue(v) end)
                     end
                 end)
@@ -4620,13 +4681,13 @@ local Fluent = (function()
             end
 
             table.insert(Window.Tabs, tab)
-            if #Window.Tabs == 1 then selectTab(tab); btn.BackgroundTransparency = 0 end
+            if #Window.Tabs == 1 then selectTab(tab) end
             return tab
         end
 
         function Window:SelectTab(i)
             local t = Window.Tabs[i]
-            if t then selectTab(t); for _, x in Window.Tabs do x._btnFrame.BackgroundTransparency = (x == t) and 0 or 1 end end
+            if t then selectTab(t) end
         end
         function Window:Destroy()
             for _, c in Lib._conns do pcall(function() c:Disconnect() end) end
