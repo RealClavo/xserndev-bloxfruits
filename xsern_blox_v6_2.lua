@@ -1,0 +1,5469 @@
+-- xSerndev | Blox Fruits | v6.2 | Update 31 (2026-12-24) | patched against xsern_full_re dump 2026-12-27
+-- cook45 for kindmops | built from 4 recon passes incl movement_test + commf probes
+-- confirmed: TweenService on HRP.CFrame = 0 snapback at speed 170
+-- all quest NPCs/mobs/bosses verified from world_origin dumps, correct remotes probed
+-- hardcoded against live recon data: Krampus/Chimney/Gift/Santa/TreeElf/Snowman remotes,
+-- Brig2 boat, Draco race trial, GetBestQuestNPC, relic combos, elite hunter paths
+
+if not game:IsLoaded() then game.Loaded:Wait() end
+repeat task.wait() until game.Players.LocalPlayer
+
+--==[ SERVICES ]==--
+local Players    = cloneref and cloneref(game:GetService("Players")) or game:GetService("Players")
+local RS         = cloneref and cloneref(game:GetService("ReplicatedStorage")) or game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local TS         = cloneref and cloneref(game:GetService("TweenService")) or game:GetService("TweenService")
+local TPS        = cloneref and cloneref(game:GetService("TeleportService")) or game:GetService("TeleportService")
+local Lighting   = game:GetService("Lighting")
+local HttpService = game:GetService("HttpService")
+local CS         = game:GetService("CollectionService")
+local VIM        = game:GetService("VirtualInputManager")
+local UIS        = game:GetService("UserInputService")
+local CoreGui    = cloneref and cloneref(game:GetService("CoreGui")) or game:GetService("CoreGui")
+
+local LP = Players.LocalPlayer
+local CommF_ = RS:WaitForChild("Remotes"):WaitForChild("CommF_")
+local CommE  = RS.Remotes:WaitForChild("CommE")
+
+-- Christmas-specific remotes (from recon)
+local XmasEvent   = RS.Remotes:FindFirstChild("ChristmasEvent")
+local XmasSleigh  = RS.Remotes:FindFirstChild("ChristmasSleigh")
+local XmasKrampusExpress = RS.Remotes:FindFirstChild("ChristmasKrampusExpress")
+local XmasKrampusGate    = RS.Remotes:FindFirstChild("ChristmasKrampusGate")
+local XmasSanta   = RS.Remotes:FindFirstChild("ChristmasSanta")
+local XmasTreeElf = RS.Remotes:FindFirstChild("ChristmasTreeElf")
+local SnowmanStack = RS.Remotes:FindFirstChild("SnowmanStackRemote")
+local RoomManager = RS.Remotes:FindFirstChild("RoomManager")
+local GetBestQuestNPC = RS.Remotes:FindFirstChild("GetBestQuestNPC")
+-- BoatUtil helper from decompiled source (unused Ship/Leviathan/ShipOperations/SailingPerks/ServerSeat remote vars removed to free register slots)
+local DracoTrial = RS.Remotes:FindFirstChild("DracoTrial")
+
+local MaxLevel = (workspace:GetAttribute("LEVEL_CAP") or 2800)
+
+--==[ STATE + PRE-KILL ]==--
+if getgenv().xSern and getgenv().xSern.Uninject then pcall(getgenv().xSern.Uninject) end
+-- stop modules left by ANY older build (they used `x = x or` and survived re-injects)
+pcall(function() getgenv().xSern_WASDMacro.stop() end)
+getgenv().xSern_tikiIdx, getgenv().xSern_tikiDone = nil, nil
+getgenv().xSern = {Flags={}, Webhook={url="",events={}}, Killed=false, Connections={}, Threads={}, Settings={}}
+local X = getgenv().xSern
+local F, S = X.Flags, X.Settings
+local function trackConn(c) table.insert(X.Connections, c); return c end
+local U = {}  -- helper namespace (keeps top-level under Luau's 200-register cap)
+local function trackThread(t) table.insert(X.Threads, t); return t end
+-- forward declarations: these were referenced before their `local` definition and resolved to nil globals
+local ensureSeated, citizenFarm, bartiloFarm, autoSecretLevels, autoLair
+-- Fluent lives inside the UI IIFE; game-logic code notifies through this shim instead of a nil global
+local function notify(title, content, dur)
+    local fl = X.Fluent
+    if fl then pcall(function() fl:Notify({Title=title, Content=content, Duration=dur or 4}) end) end
+end
+
+--==[ FS ]==--
+local hasfs = (writefile and readfile and isfile and makefolder and isfolder) ~= nil
+local ROOT, CFG = "xsern_blox", "xsern_blox/configs"
+if hasfs then
+    if not isfolder(ROOT) then makefolder(ROOT) end
+    if not isfolder(CFG)  then makefolder(CFG)  end
+end
+
+--==[ DEBUG ]==--
+local logCache, uiLogBuffer, logFrame = {}, {}, nil
+-- LOG GATE: nothing is logged during script start, and afterwards only while at least one feature is ON
+-- (or for 15 s after pressing a menu button). Errors ("ERR ...") always pass. Debug tab: "Verbose" overrides.
+X.ActiveFlags = {"AutoFarmLevel","AutoMastery","CitizenFarm","BartiloFarm","AutoFarmMaterial","AutoBoss","AutoLeviathanOnly",
+    "AutoFrozenDim","AutoRetrieveHeart","AutoPrehistoricIsland","AutoKitsuneIsland","AutoSeaEvent","Raid_Dark","AutoLair","AutoChristmas",
+    "AutoFruitSniper","AutoRainWait","AutoDraco","AutoElite","AutoStats","AutoBuyHaki","AutoSecretLevels","AutoProspector","AutoM1SeaBeast",
+    "KillAura","SlowPunch","Fly","PlayerNoclip","ESPMaster","AntiAFK","AutoDodge","BoatNoclip"}
+X.anyOn = function()
+    local F0 = X.Flags
+    for _, k in X.ActiveFlags do if F0[k] then return true end end
+    return false
+end
+X.logAllowed = function(msg)
+    if X.DebugAll then return true end
+    if type(msg) == "string" and msg:sub(1, 3) == "ERR" then return true end
+    if not X.Ready then return false end
+    return X.anyOn() or (X._manualUntil or 0) > tick()
+end
+local function dbg(tag, msg, force)
+    if not X.logAllowed(msg) then return end
+    local key = tag .. "|" .. msg
+    if not force and logCache[key] and (tick() - logCache[key]) < 2 then return end
+    logCache[key] = tick()
+    local line = ("[%s] [%s] %s"):format(os.date("%H:%M:%S"), tag, msg)
+    print(line)
+    if X.LogFile and appendfile then pcall(appendfile, X.LogFile, line .. "\n") end
+    table.insert(uiLogBuffer, line)
+    if #uiLogBuffer > 250 then table.remove(uiLogBuffer, 1) end
+    if logFrame and logFrame.Parent then
+        logFrame.Text = table.concat(uiLogBuffer, "\n")
+        pcall(function() logFrame.CanvasPosition = Vector2.new(0, 9999999) end)
+    end
+end
+local function safe(tag, fn, ...)
+    local ok, err = pcall(fn, ...)
+    if not ok then dbg(tag, "ERR " .. tostring(err), true) end
+    return ok, err
+end
+
+--==[ TRACE — logs every unverified server call: args, return values, errors, time ]==--
+if hasfs and appendfile then
+    pcall(function() if not isfolder(ROOT .. "/logs") then makefolder(ROOT .. "/logs") end end)
+    X.LogFile = ROOT .. "/logs/session_" .. os.date("%Y%m%d_%H%M%S") .. ".txt"
+    pcall(writefile, X.LogFile, "xSerndev trace log\n")
+end
+local function ser(v, depth)
+    depth = depth or 0
+    local t = typeof(v)
+    if t == "Instance" then local ok, n = pcall(function() return v:GetFullName() end); return "<" .. v.ClassName .. " " .. (ok and n or "?") .. ">" end
+    if t == "Vector3" then return ("V3(%.1f,%.1f,%.1f)"):format(v.X, v.Y, v.Z) end
+    if t == "CFrame" then return ("CF(%.1f,%.1f,%.1f)"):format(v.X, v.Y, v.Z) end
+    if t == "string" then return '"' .. (#v > 120 and v:sub(1, 120) .. "…" or v) .. '"' end
+    if t == "table" then
+        if depth >= 2 then return "{…}" end
+        local parts, n = {}, 0
+        for k, val in pairs(v) do
+            n += 1; if n > 12 then table.insert(parts, "…"); break end
+            table.insert(parts, tostring(k) .. "=" .. ser(val, depth + 1))
+        end
+        return "{" .. table.concat(parts, ", ") .. "}"
+    end
+    return tostring(v)
+end
+X.ser = ser
+local function traceCall(kind, label, fn, ...)
+    local args = table.pack(...)
+    local a = {}
+    for i = 1, args.n do a[i] = ser(args[i]) end
+    local t0 = os.clock()
+    local res = table.pack(pcall(fn, ...))
+    local ms = (os.clock() - t0) * 1000
+    if res[1] then
+        local r = {}
+        for i = 2, res.n do r[#r + 1] = ser(res[i]) end
+        dbg("trace", ("%s %s(%s) -> %s [%.0fms]"):format(kind, label, table.concat(a, ", "), #r > 0 and table.concat(r, ", ") or "nil", ms), true)
+        return table.unpack(res, 2, res.n)
+    else
+        dbg("trace", ("%s %s(%s) ERROR %s"):format(kind, label, table.concat(a, ", "), tostring(res[2])), true)
+        error(res[2], 0)
+    end
+end
+-- CommF_ wrapper (AddPoint/Buso are high-frequency: only logged when the result changes)
+local quiet = {AddPoint = true, Buso = true}
+X.CF = function(cmd, ...)
+    if quiet[cmd] then
+        local res = table.pack(CommF_:InvokeServer(cmd, ...))
+        local key = cmd .. ser(res[1])
+        if X._lastQuiet ~= key then X._lastQuiet = key; dbg("trace", "CommF_ " .. cmd .. " -> " .. ser(res[1]), true) end
+        return table.unpack(res, 1, res.n)
+    end
+    return traceCall("CommF_", tostring(cmd), function(...) return CommF_:InvokeServer(cmd, ...) end, ...)
+end
+X.FS = function(remote, ...)
+    if not remote then dbg("trace", "FireServer on MISSING remote (nil)", true); return end
+    return traceCall("Fire", remote.Name, function(...) return X.FS(remote, ...) end, ...)
+end
+X.IS = function(remote, ...)
+    if not remote then dbg("trace", "InvokeServer on MISSING remote (nil)", true); return end
+    return traceCall("Invoke", remote.Name, function(...) return remote:InvokeServer(...) end, ...)
+end
+X.dumpObj = function(tag, v, maxChildren)
+    if not v then dbg(tag, "dumpObj: nil", true); return end
+    local kids = {}
+    for i, c in v:GetChildren() do if i > (maxChildren or 30) then table.insert(kids, "…"); break end; table.insert(kids, c.Name .. ":" .. c.ClassName) end
+    local attrs = {}
+    for k, val in v:GetAttributes() do table.insert(attrs, k .. "=" .. ser(val)) end
+    local pos = "-"
+    pcall(function() pos = ser(v:IsA("Model") and v:GetPivot().Position or v.Position) end)
+    dbg(tag, ("OBJ %s [%s] pos=%s tags=%s attrs={%s} kids={%s}"):format(v:GetFullName(), v.ClassName, pos,
+        table.concat(CS:GetTags(v), ","), table.concat(attrs, ", "), table.concat(kids, ", ")), true)
+end
+
+X.probe = function(tag, fmt, ...)
+    X._probeAt = X._probeAt or {}
+    if (X._probeAt[tag] or 0) + 5 > tick() then return end
+    X._probeAt[tag] = tick()
+    local ok, msg = pcall(string.format, fmt, ...)
+    dbg(tag, "PROBE " .. (ok and msg or fmt), true)
+end
+
+--==[ UTIL ]==--
+local function getChar()
+    local c = LP.Character
+    if not c then return nil end
+    return c, c:FindFirstChild("HumanoidRootPart"), c:FindFirstChildOfClass("Humanoid")
+end
+local function alive() local c,r,h = getChar(); return c and r and h and h.Health > 0 end
+local function waitChar(timeout)
+    local t0 = tick()
+    while tick() - t0 < (timeout or 15) do
+        if alive() then return getChar() end
+        task.wait(0.1)
+    end
+    return getChar()
+end
+local function dist(v)
+    local _, r = getChar()
+    if not r or not v then return math.huge end
+    if typeof(v) == "CFrame" then v = v.Position end
+    if typeof(v) == "Instance" and v:IsA("BasePart") then v = v.Position end
+    return (r.Position - v).Magnitude
+end
+local function safeChildren(parent)
+    if not parent then return {} end
+    local ok, c = pcall(function() return parent:GetChildren() end)
+    if not ok or not c then return {} end
+    return c
+end
+local function safeEnemies()
+    local e = workspace:FindFirstChild("Enemies")
+    if not e then return {} end
+    return safeChildren(e)
+end
+
+--==[ WORLD ]==--
+local realm = require(RS.Util.Realm)
+local World = {
+    Sea1    = function() return realm.getCurrentSeaAsync() == "Sea1" end,
+    Sea2    = function() return realm.getCurrentSeaAsync() == "Sea2" end,
+    Sea3    = function() return realm.getCurrentSeaAsync() == "Sea3" end,
+    Current = function() return realm.getCurrentSeaAsync() end,
+}
+
+--==[ ITEM REPL ]==--
+local KEYS, IRS, MATCH
+safe("init", function()
+    KEYS  = require(RS.ItemReplicationService.KEYS)
+    IRS   = require(RS.ItemReplicationService)
+    MATCH = require(RS.ItemConfig.Storage).match
+end)
+local function hasItem(name)
+    if not IRS then return false end
+    local ok, data = pcall(function() return IRS:GetItems(KEYS.QUANTITY) end)
+    if not ok or not data then return false end
+    for _, v in data do
+        local m = MATCH(v.ItemId); local item = m and m._ok
+        if item and item.Index and item.Index.StorageKey == name then return true, v.Value end
+    end
+    return false
+end
+
+--==[ VERIFIED HELPERS (moved to top so they're in-scope for all later usage) ]==--
+-- these were declared later causing forward-reference errors
+-- all wrapped in a single do-end + xSern namespace for register efficiency
+local getDangerRaw, getDangerLevel, currentLocation, isBlueMoon
+local findKitsuneIsland
+local hasLeviathanInWorkspace, hasLeviathanFog, isLeviathanActive, isLeviathanGravityActive
+local findAllLeviathanParts, equipVolcanicMagnet
+-- VERIFIED: Leviathan spawn center is Sea Level 6 zone (user-verified in-game coords)
+-- Old dump (20000, -4, 15000) was LeviSpawn animation cinematic center, NOT real spawn
+local LeviathanSpawnCenter = Vector3.new(-50212, 127, -12279)
+do
+    local DangerThresholds = {0, 80, 160, 240, 300, 400, 500}
+    getDangerRaw = function() return LP:GetAttribute("DangerLevel") or 0 end
+    getDangerLevel = function()
+        local n = getDangerRaw()
+        local lvl = 0
+        for i, t in DangerThresholds do
+            if t <= n then lvl = i end
+        end
+        return lvl
+    end
+    currentLocation = function()
+        return _G.CurrentLocation or (LP.Data.SpawnPoint and LP.Data.SpawnPoint.Value) or "?"
+    end
+    isBlueMoon = function() return Lighting:GetAttribute("IsBlueMoon") == true end
+    findKitsuneIsland = function()
+        local map = workspace:FindFirstChild("Map")
+        return map and map:FindFirstChild("KitsuneIsland") or nil
+    end
+    hasLeviathanInWorkspace = function()
+        -- method 1: workspace.Enemies (classic Leviathan Head + segments)
+        local en = workspace:FindFirstChild("Enemies")
+        if en then
+            for _, v in en:GetChildren() do if v.Name:match("Leviathan") then return true end end
+        end
+        -- method 2: VERIFIED from SeaBosses.lua dump - tag "SeaBoss" (KingGravelhead = Levi)
+        local ok, tagged = pcall(function()
+            return game:GetService("CollectionService"):GetTagged("SeaBoss")
+        end)
+        if ok and tagged and #tagged > 0 then
+            for _, t in tagged do
+                if t:GetAttribute("Kind") == "KingGravelhead" then return true end
+            end
+        end
+        return false
+    end
+    hasLeviathanFog = function()
+        local ll = Lighting:FindFirstChild("LightingLayers")
+        local fog = ll and ll:FindFirstChild("LeviathanFog")
+        local intensity = fog and fog:FindFirstChild("Intensity")
+        return intensity and intensity.Value and intensity.Value > 0
+    end
+    isLeviathanGravityActive = function() return math.abs(workspace.Gravity - 278.604) < 0.5 end
+    isLeviathanActive = function()
+        return hasLeviathanInWorkspace() or hasLeviathanFog() or (math.abs(workspace.Gravity - 278.604) < 0.5)
+    end
+    findAllLeviathanParts = function()
+        local parts = {}
+        for _, fname in {"Enemies", "SeaBeasts"} do
+        local en = workspace:FindFirstChild(fname)
+        for _, v in (en and en:GetChildren() or {}) do
+            if v:IsA("Model") and v.Name:match("Leviathan") then
+                local hum = v:FindFirstChildWhichIsA("Humanoid", true)
+                local hrp = v:FindFirstChild("HumanoidRootPart") or v.PrimaryPart or v:FindFirstChildWhichIsA("BasePart", true)
+                local hpVal = v:FindFirstChild("Health")
+                local hpA = (hum and hum.Health) or (hpVal and hpVal:IsA("ValueBase") and hpVal.Value) or v:GetAttribute("Health") or 0
+                if not hum then hum = {Health = hpA} end
+                if hrp and hpA > 0 then
+                    local segId = v:GetAttribute("SegmentId")
+                    table.insert(parts, {model=v, hum=hum, hrp=hrp, isHead=(v.Name=="Leviathan"), segId=segId})
+                end
+            end
+        end
+        end
+        return parts
+    end
+    equipVolcanicMagnet = function()
+        for _, v in LP.Backpack:GetChildren() do
+            if v:IsA("Tool") and v.Name == "Volcanic Magnet" then
+                local c = LP.Character
+                local h = c and c:FindFirstChildOfClass("Humanoid")
+                if h then h:EquipTool(v); return true end
+            end
+        end
+        pcall(function() X.CF("UseItem", "Volcanic Magnet") end)
+        pcall(function() X.CF("EquipItem", "Volcanic Magnet") end)
+        return false
+    end
+end
+
+--==[ TWEEN v5 - STANDARD CHEAT PATTERN - TweenService only, no CFrame step ]==--
+-- the broken v4 approach set CFrame every RenderStepped = server rejects/snapsback.
+-- correct cheat pattern: use TweenService Create on HRP.CFrame, let it run.
+-- lower speed = less snapback. max safe speed 170.
+local activeTween, travelMode = nil, false
+local function stopTween()
+    if activeTween then pcall(function() activeTween:Cancel() end); activeTween = nil end
+    travelMode = false
+    local _, _, h = getChar()
+    if h then h.Sit = false; h.PlatformStand = false end
+end
+local function calcSpeed(d, cap)
+    cap = cap or (S.TweenSpeed or 170)
+    return math.min(cap, 200)  -- hard cap at 200, user confirmed safe
+end
+local function tween(target, speedCap, high)
+    local _, r, h = waitChar()
+    if not r then return nil end
+    if typeof(target) == "CFrame" then target = target.Position end
+    if typeof(target) == "Instance" then target = target.Position end
+    if h then h.Sit = false end
+    local pos = target + Vector3.new(0, high or 0, 0)
+    local rot = r.CFrame - r.Position
+    local final = CFrame.new(pos) * rot
+    local d = (r.Position - final.Position).Magnitude
+    if d < 2 then return nil end
+    local s = calcSpeed(d, speedCap)
+    local t = d / s
+    stopTween()
+    travelMode = true
+    activeTween = TS:Create(r, TweenInfo.new(t, Enum.EasingStyle.Linear, Enum.EasingDirection.Out), {CFrame = final})
+    activeTween:Play()
+    activeTween.Completed:Connect(function() travelMode = false end)
+    return activeTween
+end
+local function tweenWait(target, speedCap, high)
+    local tw = tween(target, speedCap, high)
+    if tw then tw.Completed:Wait() end
+end
+
+--==[ SEA TRAVEL ]==--
+local Travel = {
+    Sea1 = function() if not World.Sea1() then dbg("travel","sea1",true); X.CF("TravelMain") end end,
+    Sea2 = function() if not World.Sea2() then dbg("travel","sea2",true); X.CF("TravelDressrosa") end end,
+    Sea3 = function() if not World.Sea3() then dbg("travel","sea3",true); X.CF("TravelZou") end end,
+}
+
+--==[ WEAPON ]==--
+local function equipByTooltip(tip)
+    tip = tip or "Melee"
+    local c, _, h = getChar()
+    if not h then return end
+    -- CHECK IF ALREADY EQUIPPED CORRECT WEAPON - don't re-equip (prevents switching)
+    local currentTool = c and c:FindFirstChildOfClass("Tool")
+    if currentTool and currentTool.ToolTip == tip then
+        return currentTool  -- already equipped, do nothing
+    end
+    -- find and equip the EXACT requested tooltip
+    for _, v in LP.Backpack:GetChildren() do
+        if v:IsA("Tool") and v.ToolTip == tip then
+            if c and not c:FindFirstChild("HasBuso") then pcall(function() X.CF("Buso") end) end
+            h:EquipTool(v)
+            return v
+        end
+    end
+    -- NO FALLBACK - if locked to Melee and no melee found, don't equip something else
+    return nil
+end
+local REMOTE_R, REMOTE_ID
+for _, folder in {RS.Util, RS.Common, RS.Remotes, RS.Assets, RS.FX} do
+    for _, n in safeChildren(folder) do
+        if n:IsA("RemoteEvent") and n:GetAttribute("Id") then REMOTE_R, REMOTE_ID = n, n:GetAttribute("Id") end
+    end
+end
+local function registerHit(targets, head)
+    pcall(function() RS.Modules.Net["RE/RegisterAttack"]:FireServer() end)
+    pcall(function()
+        RS.Modules.Net["RE/RegisterHit"]:FireServer(head, targets, {},
+            tostring(LP.UserId):sub(2,4) .. tostring(coroutine.running()):sub(11,15))
+    end)
+    if REMOTE_R and REMOTE_ID then
+        pcall(function()
+            cloneref(REMOTE_R):FireServer(
+                string.gsub("RE/RegisterHit", ".", function(c) return string.char(bit32.bxor(string.byte(c), math.floor(workspace:GetServerTimeNow()/10%10)+1)) end),
+                bit32.bxor(REMOTE_ID + 909090, RS.Modules.Net.seed:InvokeServer() * 2), head, targets)
+        end)
+    end
+end
+-- v6.5 NATIVE ATTACK (U31 CombatController.lua: RegisterAttack:FireServer(animLen, comboIdx) followed by a
+-- Validator2 PRNG token and the hit). We don't forge that chain: we aim the camera and send a real M1 click /
+-- skill key so the game's own combat code produces every packet itself.
+do  -- scoped: keeps top-level under Luau's 200-register cap
+local function aimAt(pos)
+    local cam = workspace.CurrentCamera
+    local _, r = getChar()
+    if not cam or not r or not pos then return end
+    pcall(function() r.CFrame = CFrame.lookAt(r.Position, Vector3.new(pos.X, r.Position.Y, pos.Z)) end)
+    pcall(function() cam.CFrame = CFrame.lookAt(cam.CFrame.Position, pos) end)
+end
+local function nativeM1(pos)
+    aimAt(pos)
+    local cam = workspace.CurrentCamera
+    local vp = cam and cam.ViewportSize or Vector2.new(800, 600)
+    local x, y = vp.X / 2, vp.Y / 2
+    if pos and cam then
+        local sp, on = cam:WorldToViewportPoint(pos)
+        if on then x, y = sp.X, sp.Y end
+    end
+    pcall(function()
+        VIM:SendMouseButtonEvent(x, y, 0, true, game, 0)
+        task.wait(0.03)
+        VIM:SendMouseButtonEvent(x, y, 0, false, game, 0)
+    end)
+end
+local SkillKeys = {Enum.KeyCode.Z, Enum.KeyCode.X, Enum.KeyCode.C, Enum.KeyCode.V, Enum.KeyCode.F}
+local function nativeSkills(pos)
+    if not F.SeaUseSkills then return end
+    X._skillIdx = (X._skillIdx or 0) % #SkillKeys + 1
+    if (X._skillAt or 0) + (S.SkillGap or 0.6) > tick() then return end
+    X._skillAt = tick()
+    aimAt(pos)
+    local k = SkillKeys[X._skillIdx]
+    pcall(function()
+        VIM:SendKeyEvent(true, k, false, game); task.wait(0.05); VIM:SendKeyEvent(false, k, false, game)
+    end)
+end
+-- "All" rotation: per weapon (Melee -> Blox Fruit -> Sword -> Gun) press Z X C V F once each, and every
+-- other call an M1 with the chosen M1 weapon (Melee or Sword). Missing weapons are skipped automatically.
+local RotWeapons = {"Melee", "Blox Fruit", "Sword", "Gun"}
+local function hasTip(tip)
+    local c = LP.Character
+    for _, src in {LP.Backpack, c} do
+        if src then for _, t in src:GetChildren() do if t:IsA("Tool") and t.ToolTip == tip then return true end end end
+    end
+    return false
+end
+local function rotationAttack(pos)
+    X._rot = X._rot or {w = 1, k = 0, n = 0}
+    local R = X._rot
+    R.n += 1
+    if R.n % 2 == 0 then  -- M1 turn
+        local m1w = F.SeaM1Weapon or "Melee"
+        if hasTip(m1w) then equipByTooltip(m1w); nativeM1(pos) end
+        return
+    end
+    -- skill turn: find next weapon that exists
+    for _ = 1, #RotWeapons do
+        if R.k >= #SkillKeys then R.k = 0; R.w = R.w % #RotWeapons + 1 end
+        if hasTip(RotWeapons[R.w]) then break end
+        R.k = #SkillKeys
+    end
+    local w = RotWeapons[R.w]
+    if not hasTip(w) then nativeM1(pos); return end
+    equipByTooltip(w)
+    R.k += 1
+    aimAt(pos)
+    local k = SkillKeys[R.k]
+    pcall(function() VIM:SendKeyEvent(true, k, false, game); task.wait(0.05); VIM:SendKeyEvent(false, k, false, game) end)
+end
+getgenv().xSern_nativeAttackSet = true
+getgenv().xSern_nativeAttack = function(pos)
+    if (F.SeaWeapon or "All") == "All" then rotationAttack(pos) return end
+    nativeM1(pos); nativeSkills(pos)
+end
+end
+
+local function attackNearby(range, mode)
+    range = range or (S.AttackRange or 80)
+    local parts = {}
+    for _, v in safeEnemies() do
+        local hrp = v:FindFirstChild("HumanoidRootPart"); local hum = v:FindFirstChild("Humanoid")
+        if hrp and hum and hum.Health > 0 and dist(hrp) <= range then
+            for _, b in v:GetChildren() do
+                if b:IsA("BasePart") then parts[#parts+1] = {v, b} end
+            end
+        end
+    end
+    if #parts == 0 then return end
+    if mode ~= "native" then  -- default (farm, mastery, boss, elite, combat): the user-tested registerHit path with the CURRENT weapon
+        registerHit(parts, parts[1][1]:FindFirstChild("Head") or parts[1][2]); return
+    end
+    getgenv().xSern_nativeAttack(parts[1][2].Position)
+end
+
+--==[ FINDERS ]==--
+local function findEnemy(name)
+    for _, v in safeEnemies() do
+        if v.Name == name and v:FindFirstChild("Humanoid") and v.Humanoid.Health > 0 then return v end
+    end
+end
+local function findEnemyContains(sub)
+    local lower = sub:lower()
+    for _, v in safeEnemies() do
+        if v.Name:lower():find(lower) and v:FindFirstChild("Humanoid") and v.Humanoid.Health > 0 then return v end
+    end
+end
+local function nearestEnemy(maxDist, nameFilter)
+    maxDist = maxDist or 2000
+    local best, bd
+    for _, v in safeEnemies() do
+        if not nameFilter or v.Name == nameFilter then
+            local hrp = v:FindFirstChild("HumanoidRootPart"); local hum = v:FindFirstChild("Humanoid")
+            if hrp and hum and hum.Health > 0 then
+                local d = dist(hrp)
+                if d <= maxDist and (not bd or d < bd) then best, bd = v, d end
+            end
+        end
+    end
+    return best, bd
+end
+
+-- Mastery farming - weapon-specific mob targets
+-- data tables wrapped in do-end to free top-level register slots (Luau cap=200)
+local MasteryMobs
+local masteryFarm
+do
+    MasteryMobs = {
+        Melee = {Sea1="Toga Warrior", Sea2="Marine Captain", Sea3="Mythological Pirate"},
+        Sword = {Sea1="Military Soldier", Sea2="Marine Lieutenant", Sea3="Jungle Pirate"},
+        Gun   = {Sea1="Military Spy", Sea2="Lab Subordinate", Sea3="Pistol Billionaire"},
+        Fruit = {Sea1="Royal Soldier", Sea2="Water Fighter", Sea3="Grand Devotee"},
+    }
+    getgenv().xSern_MasteryPos = {
+        ["Toga Warrior"]=Vector3.new(-1819,9,-2737), ["Marine Captain"]=Vector3.new(-1928,73,-3120),
+        ["Mythological Pirate"]=Vector3.new(-13320,519,-6785), ["Military Soldier"]=Vector3.new(-5418,18,8421),
+        ["Marine Lieutenant"]=Vector3.new(-3013,71,-2922), ["Jungle Pirate"]=Vector3.new(-11918,333,-10744),
+        ["Military Spy"]=Vector3.new(-5715,77,8835), ["Lab Subordinate"]=Vector3.new(-5898,82,-4555),
+        ["Pistol Billionaire"]=Vector3.new(-667,85,6008), ["Royal Soldier"]=Vector3.new(-7176,5541,947),
+        ["Water Fighter"]=Vector3.new(-3332,239,-10553), ["Grand Devotee"]=Vector3.new(9720,-1990,10134),
+    }
+    local MasteryPos = getgenv().xSern_MasteryPos
+    -- VERIFIED (xsern_full_re workspace_tree): workspace._WorldOrigin.EnemySpawns children are named "Mob [Lv. N]"
+    -- and sit at the mob's spawn. Read live, so the list always matches the sea you are in.
+    getgenv().xSern_spawnList = function()
+        local out, byName = {}, {}
+        local wo = workspace:FindFirstChild("_WorldOrigin")
+        local es = wo and wo:FindFirstChild("EnemySpawns")
+        for _, sp in (es and es:GetChildren() or {}) do
+            local name, lv = sp.Name:match("^(.-)%s*%[Lv%.%s*(%d+)%]")
+            name = name or sp.Name
+            local ok, pos = pcall(function() return sp:IsA("BasePart") and sp.Position or sp:GetPivot().Position end)
+            if ok and pos then
+                local e = byName[name]
+                if not e then e = {name = name, lv = tonumber(lv) or 0, pos = pos, n = 1}; byName[name] = e; table.insert(out, e)
+                else e.pos = (e.pos * e.n + pos) / (e.n + 1); e.n += 1 end
+            end
+        end
+        table.sort(out, function(a, b) return a.lv < b.lv end)
+        return out, byName
+    end
+    masteryFarm = function(weapon)
+    weapon = weapon or "Melee"
+    local sea = World.Current()
+    local mob = MasteryMobs[weapon] and MasteryMobs[weapon][sea]
+    local chosen = F.MasteryMob
+    if chosen and chosen ~= "Auto (per weapon)" then
+        mob = chosen:gsub("%s*%[Lv%.%s*%d+%]$", "")
+        local _, byName = getgenv().xSern_spawnList()
+        if byName[mob] then MasteryPos[mob] = byName[mob].pos end
+    end
+    if not mob then dbg("mastery","no map for " .. weapon .. " in " .. sea); return end
+    X.probe("mastery", "weapon=%s mob=%s live=%s", weapon, mob, tostring(findEnemy(mob) ~= nil))
+    local tip = weapon == "Fruit" and "Blox Fruit" or weapon
+    equipByTooltip(tip)
+    local target = findEnemy(mob) or nearestEnemy(300, mob)
+    if target and target:FindFirstChild("HumanoidRootPart") then
+        tween(target.HumanoidRootPart.Position + Vector3.new(0, S.AttackHeight or 20, S.AttackOffset or 6), S.TweenSpeed or 170)
+        if dist(target.HumanoidRootPart) <= (S.AttackRange or 80) then attackNearby() end
+    else
+        local pos = MasteryPos[mob]
+        if pos then dbg("mastery","to " .. mob .. " for " .. weapon, true); tweenWait(pos, S.TweenSpeed or 170) end
+    end
+    end  -- masteryFarm
+end  -- do block
+
+--==[ QUEST SYSTEM - uses GetBestQuestNPC remote (new) ]==--
+local Quest = {Current="", Name=""}
+if RS.Remotes:FindFirstChild("QuestUpdate") then
+    trackConn(RS.Remotes.QuestUpdate.OnClientEvent:Connect(function(a)
+        if a and typeof(a) == "table" then
+            for i, _ in a.Progress do Quest.Current = i break end
+            Quest.Name = a.InternalQuestName
+        else Quest.Current = ""; Quest.Name = "" end
+    end))
+end
+local function getBestQuestNPCData()
+    if not GetBestQuestNPC then return nil end
+    local ok, data = pcall(function() return X.IS(GetBestQuestNPC) end)
+    if not ok then return nil end
+    return data
+end
+local function takeBestQuest()
+    if Quest.Current ~= "" then return end
+    local data = getBestQuestNPCData()
+    dbg("quest", "GetBestQuestNPC raw = " .. ser(data), true)
+    if not data then dbg("quest","no best quest available"); return end
+    -- data format: {NPC=<model>, Position=Vector3, QuestName=string, QuestId=number}
+    local pos = data.Position or (data.NPC and data.NPC.PrimaryPart and data.NPC.PrimaryPart.Position)
+    local qn, id = data.QuestName, data.QuestId
+    if pos and qn and id then
+        dbg("quest","taking " .. qn .. " id " .. tostring(id))
+        tweenWait(pos, S.TweenSpeed or 280)
+        task.wait(0.3)
+        pcall(function() X.CF("StartQuest", qn, id) end)
+    end
+end
+
+--==[ FARM - maxlevel = nearest mob chase ]==--
+local function farmTick()
+    local lv = LP.Data.Level.Value
+    -- quest flow
+    if lv < MaxLevel then takeBestQuest() end
+    -- find quest mob or nearest
+    local target
+    if Quest.Current ~= "" then
+        target = findEnemy(Quest.Current)
+    end
+    if not target then target = nearestEnemy(F.FarmRadius or 2000) end
+    if target and target:FindFirstChild("HumanoidRootPart") then
+        local offset = Vector3.new(0, S.AttackHeight or 20, S.AttackOffset or 6)
+        tween(target.HumanoidRootPart.Position + offset, S.TweenSpeed or 280)
+        if dist(target.HumanoidRootPart) <= (S.AttackRange or 80) then
+            equipByTooltip(); attackNearby()
+        end
+    else
+        -- no enemies loaded: travel to a known hotspot per sea
+        local hotspots = {
+            Sea1 = Vector3.new(-1143, 40, -497),
+            Sea2 = Vector3.new(-5035, 27, -3215),
+            Sea3 = Vector3.new(-13234, 331, -7625), -- Deep Forest quest giver
+        }
+        local hs = hotspots[World.Current()]
+        if hs then
+            dbg("farm","no enemies, going to hotspot")
+            tween(hs, S.TweenSpeed or 280)
+        end
+    end
+end
+
+--==[ MATERIAL MOBS - verified from recon spawns ]==--
+local farmMaterial
+do
+    local MatMap = {
+    Sea1 = {
+        ["Angel Wings"]    = {mobs={"Shanda","Royal Squad","Royal Soldier"}, pos=Vector3.new(-5957,5470,1751)},
+        ["Leather"]        = {mobs={"Brute","Pirate"}, pos=Vector3.new(-1086,28,4343)},
+        ["Scrap Metal"]    = {mobs={"Brute","Pirate"}, pos=Vector3.new(-1086,28,4343)},
+        ["Magma Ore"]      = {mobs={"Military Soldier","Military Spy","Magma General"}, pos=Vector3.new(-5418,18,8421)},
+        ["Fish Tail"]      = {mobs={"Fishman Warrior","Fishman Commando"}, pos=Vector3.new(60737,24,1396)},
+    },
+    Sea2 = {
+        ["Leather"]            = {mobs={"Marine Captain","Marine Lieutenant"}, pos=Vector3.new(-1928,73,-3120)},
+        ["Scrap Metal"]        = {mobs={"Marine Captain","Marine Lieutenant"}, pos=Vector3.new(-1928,73,-3120)},
+        ["Magma Ore"]          = {mobs={"Magma Ninja","Lava Pirate"}, pos=Vector3.new(-5885,33,-5501)},
+        ["Ectoplasm"]          = {mobs={"Ship Deckhand","Ship Engineer","Ship Steward","Ship Officer"}, pos=Vector3.new(1157,126,32930)},
+        ["Mystic Droplet"]     = {mobs={"Water Fighter"}, pos=Vector3.new(-3332,239,-10553)},
+        ["Radioactive Material"]={mobs={"Factory Staff","Lab Subordinate"}, pos=Vector3.new(386,73,92)},
+        ["Vampire Fang"]       = {mobs={"Vampire","Zombie"}, pos=Vector3.new(-6277,9,-1269)},
+    },
+    Sea3 = {
+        ["Leather"]        = {mobs={"Jungle Pirate","Forest Pirate","Musketeer Pirate"}, pos=Vector3.new(-11918,333,-10744)},
+        ["Fish Tail"]      = {mobs={"Fishman Raider","Fishman Captain"}, pos=Vector3.new(-10223,333,-8483)},
+        ["Conjured Cocoa"] = {mobs={"Chocolate Bar Battler","Cocoa Warrior","Sweet Thief"}, pos=Vector3.new(701,26,-12708)},
+        ["Dragon Scale"]   = {mobs={"Dragon Crew Warrior","Dragon Crew Archer"}, pos=Vector3.new(6919,58,-941)},
+        ["Gunpowder"]      = {mobs={"Pistol Billionaire","Pirate Millionaire"}, pos=Vector3.new(-667,85,6008)},
+        ["Mini Tusk"]      = {mobs={"Mythological Pirate","High Disciple","Grand Devotee","Ocean Prophet"}, pos=Vector3.new(-13320,519,-6785)},
+        ["Bones"]          = {mobs={"Reborn Skeleton","Living Zombie","Demonic Soul","Posessed Mummy"}, pos=Vector3.new(-9427,172,6048)},
+        ["Candy Cane"]     = {mobs={"Candy Pirate","Candy Rebel","Snow Demon"}, pos=Vector3.new(-1279,29,-14628)},
+        ["Prospector"]     = {mobs={"Serpent Hunter","Sun-kissed Warrior","Isle Champion"}, pos=Vector3.new(-16443,72,1693)},
+    },
+}
+farmMaterial = function(mat)
+    local sea = World.Current()
+    local info = MatMap[sea] and MatMap[sea][mat]
+    if not info then dbg("mat","no map for " .. mat .. " in " .. sea); return end
+    X.probe("mat", "%s in %s: mobs=%s spawnPos=%s", mat, sea, table.concat(info.mobs, "/"), ser(info.pos))
+    local best, bd
+    for _, v in safeEnemies() do
+        if v:FindFirstChild("HumanoidRootPart") and v:FindFirstChild("Humanoid") and v.Humanoid.Health > 0 and table.find(info.mobs, v.Name) then
+            local d = dist(v.HumanoidRootPart)
+            if not best or d < bd then best, bd = v, d end
+        end
+    end
+    if best then
+        tween(best.HumanoidRootPart.Position + Vector3.new(0, 18, 5), S.TweenSpeed or 280)
+        if dist(best.HumanoidRootPart) <= 80 then equipByTooltip(); attackNearby() end
+    else
+        tweenWait(info.pos, S.TweenSpeed or 280)
+    end
+end  -- farmMaterial
+end  -- do block (MatMap)
+
+--==[ BOSSES - all confirmed from EnemySpawns recon ]==--
+local Bosses, bossList, autoBossTick
+do
+    Bosses = {
+    Sea1 = {
+        ["The Gorilla King"]=Vector3.new(-1194,11,-550),
+        ["Chef"]=Vector3.new(-1120,55,4121),
+        ["Vice Admiral"]=Vector3.new(-5011,15,4384),
+        ["Yeti"]=Vector3.new(1182,104,-1617),
+        ["Mob Boss"]=Vector3.new(-2881,7,5431),
+        ["Saber Expert"]=Vector3.new(-1527,34,-33),
+        ["Warden"]=Vector3.new(5623,1,734),
+        ["Ice Admiral"]=Vector3.new(1212,20,-1430),
+        ["Fishman Lord"]=Vector3.new(61353,67,1029),
+        ["Magma General"]=Vector3.new(-5626,55,8623),
+        ["Sky Warlord"]=Vector3.new(-6272,5473,1888),
+        ["Lightning God"]=Vector3.new(-7125,5596,112),
+        ["Cyborg"]=Vector3.new(6252,9,4941),
+    },
+    Sea2 = {
+        ["Jeremy"]=Vector3.new(2338,451,700),
+        ["Orbitus"]=Vector3.new(-2138,76,-4326),
+        ["Smoke Admiral"]=Vector3.new(-4857,234,-5583),
+        ["Awakened Ice Admiral"]=Vector3.new(6552,325,-6990),
+        ["rip_indra"]=Vector3.new(-26952,22,329),
+        -- not in spawns but tp-able:
+        ["Darkbeard"]=Vector3.new(3673,113,-3786),
+        ["Cursed Captain"]=Vector3.new(922,126,32873),
+        ["Tide Keeper"]=Vector3.new(-3608,240,-11418),
+    },
+    Sea3 = {
+        -- confirmed from recon spawns:
+        ["Stone"]=Vector3.new(-1110,53,6812),
+        ["Hydra Leader"]=Vector3.new(5889,1020,-118),
+        ["Kilo Admiral"]=Vector3.new(2998,509,-7344),
+        ["Longma"]=Vector3.new(-10156,338,-9446),
+        ["Beautiful Pirate"]=Vector3.new(5367,26,-65),
+        ["Cake Queen"]=Vector3.new(-678,381,-11114),  -- CORRECTED from spawns
+        ["Captain Elephant"]=Vector3.new(-13365,321,-8484),  -- NEW from recon
+        -- dynamic/needs summoning:
+        ["rip_indra True Form"]=Vector3.new(-5437,816,-2702),
+        ["Don Swan"]=Vector3.new(2289,15,863),
+        ["Cake Prince"]=Vector3.new(-1860,30,-12120),
+        ["Dough King"]=Vector3.new(-2062,67,-12438),
+        ["Soul Reaper"]=Vector3.new(-9478,142,5567),
+        ["Ice Queen"]=Vector3.new(6675,273,-6885),
+        ["Garp"]=Vector3.new(-5058,314,-3167),
+        -- xmas:
+        ["Krampus"]=Vector3.new(-1279,29,-14628),
+        ["Santa"]=Vector3.new(-16642,213,435),
+    },
+}
+local EliteBosses = {"Diablo","Deandre","Urban","Tyrant of the Skies"}
+bossList = function(sea)
+    sea = sea or World.Current()
+    local out = {}
+    for k, _ in pairs(Bosses[sea] or {}) do table.insert(out, k) end
+    for _, e in EliteBosses do table.insert(out, e .. " (elite)") end
+    table.sort(out)
+    return out
+end
+autoBossTick = function()
+    if not F.BossTarget or F.BossTarget == "" then return end
+    local realName = F.BossTarget:gsub(" %(elite%)$", "")
+    X.probe("boss", "target=%s live=%s", realName, tostring((findEnemy(realName) or findEnemyContains(realName:sub(1, 8))) ~= nil))
+    local isElite = F.BossTarget:find(" %(elite%)") ~= nil
+    -- try live enemy first
+    local b = findEnemy(realName) or findEnemyContains(realName:sub(1, 8))
+    if b and b:FindFirstChild("HumanoidRootPart") then
+        local offset = Vector3.new(0, S.AttackHeight or 20, S.AttackOffset or 7)
+        tween(b.HumanoidRootPart.Position + offset, S.TweenSpeed or 280)
+        if dist(b.HumanoidRootPart) <= (S.AttackRange or 80) then equipByTooltip(); attackNearby() end
+        return
+    end
+    -- not live
+    if isElite then
+        if (X._eliteAt or 0) + 60 < tick() then
+            X._eliteAt = tick()
+            pcall(function() X.CF("EliteHunter") end)
+            dbg("boss","took elite hunter quest (elite spawns server-side)")
+        end
+        task.wait(2)
+        return
+    end
+    local sea = World.Current()
+    local pos = Bosses[sea] and Bosses[sea][realName]
+    if pos then
+        dbg("boss","traveling to " .. realName)
+        tweenWait(pos, S.TweenSpeed or 280)
+    else
+        dbg("boss", realName .. " not in " .. sea .. " - switch sea")
+    end
+end  -- autoBossTick
+end  -- do block (Bosses)
+
+--==[ SEA EVENTS - uses workspace.SeaEvents folder + SeaBeasts ]==--
+-- U31 sea beast (redesigned): structure not in dump (folder empty) -> accept every layout + log it once
+local function sbHealth(v)
+    local h = v:FindFirstChild("Health")
+    if h and h:IsA("ValueBase") then return h.Value end
+    local a = v:GetAttribute("Health") or v:GetAttribute("HP") or v:GetAttribute("CurrentHealth")
+    if type(a) == "number" then return a end
+    local hum = v:FindFirstChildWhichIsA("Humanoid", true)
+    if hum then return hum.Health end
+    return nil
+end
+local function sbRoot(v)
+    return v:FindFirstChild("HumanoidRootPart") or (v:IsA("Model") and v.PrimaryPart) or v:FindFirstChildWhichIsA("BasePart", true)
+end
+local function sbLogStructure(v)
+    X._sbLogged = X._sbLogged or {}
+    if X._sbLogged[v] then return end
+    X._sbLogged[v] = true
+    local parts = {}
+    for _, c in v:GetChildren() do table.insert(parts, c.Name .. ":" .. c.ClassName) if #parts >= 25 then break end end
+    local attrs = {}
+    for k, val in v:GetAttributes() do table.insert(attrs, k .. "=" .. tostring(val)) end
+    dbg("seabeast", ("FOUND %s [%s] hp=%s | children: %s | attrs: %s"):format(v.Name, v.ClassName,
+        tostring(sbHealth(v)), table.concat(parts, ", "), table.concat(attrs, ", ")), true)
+end
+local findSeaBeastByTier
+do
+    local SeaBeastTiers = {
+        [1] = {min=30000, max=60000, label="Sea Beast I"},
+        [2] = {min=60000, max=150000, label="Sea Beast II"},
+        [3] = {min=150000, max=math.huge, label="Sea Beast III"},
+    }
+    findSeaBeastByTier = function(tier)
+    local sb = workspace:FindFirstChild("SeaBeasts")
+    if not sb then return end
+    local t = SeaBeastTiers[tier]; if not t then return end
+    for _, v in safeChildren(sb) do
+        local hp = sbHealth(v)
+        if hp and hp > 0 then
+            sbLogStructure(v)
+            if hp >= t.min and hp < t.max then return v, t.label end
+        end
+    end
+    end  -- findSeaBeastByTier
+end  -- do block (SeaBeastTiers)
+local function findAnySeaBeast()
+    for _, v in safeChildren(workspace:FindFirstChild("SeaBeasts")) do
+        local hp = sbHealth(v)
+        if hp and hp > 0 and sbRoot(v) then sbLogStructure(v); return v end  -- any live beast (U31 HP scale unknown)
+    end
+end
+-- scan workspace.SeaEvents folder
+local function findSeaEventByName(sub)
+    local se = workspace:FindFirstChild("SeaEvents")
+    for _, v in safeChildren(se) do
+        if v.Name:lower():find(sub:lower()) then return v end
+    end
+end
+local function findTerrorShark() return findSeaEventByName("Terror") or findSeaEventByName("Shark") end
+local function findGhostShip() return findSeaEventByName("Ghost") end
+local function findSwanAdmiral() return findEnemyContains("Swan Admiral") end
+local function findCursedCaptain() return findEnemyContains("Cursed Captain") end
+
+local function myBoat()
+    if not workspace:FindFirstChild("Boats") then return end
+    for _, v in safeChildren(workspace.Boats) do
+        if v:IsA("Model") and v:FindFirstChild("Owner") and tostring(v.Owner.Value) == LP.Name
+          and v:FindFirstChild("Humanoid") and v.Humanoid.Value > 0 and v:FindFirstChild("Engine") and dist(v.Engine) <= 2500 then
+            return v
+        end
+    end
+end
+-- VERIFIED from recon + dump: Boat Dealer NPC exact pos Workspace.NPCs."Boat Dealer"
+local BoatSpawnBySea = {
+    Sea1 = Vector3.new(-12.7, 10.3, 2955),
+    Sea2 = Vector3.new(-390, 77, 673),
+    Sea3 = Vector3.new(-16928.9, 7.8, 434.6),  -- VERIFIED from live entity dump
+}
+-- VERIFIED from Workspace.NPCs.Spy (entity_log.jsonl): Tiki temple roof
+local SpyPosTiki = Vector3.new(-16469.5, 527.1, 537.8)
+-- VERIFIED from BoatController: closest BoatSpawn child used as spawn CFrame
+-- scan BoatDealer shop GUI for available boats (unlocked + affordable)
+local function scanAvailableBoats()
+    local out = {}
+    -- shop GUIs: look for BoatShop or similar
+    for _, g in LP.PlayerGui:GetDescendants() do
+        if g:IsA("TextLabel") or g:IsA("TextButton") then
+            local t = g.Text or ""
+            -- match "Boatname [$price]" or "Boatname [FREE]"
+            local name, price = t:match("^(.+)%s*%[%$?(%d+)%]"), nil
+            if t:find("%[FREE%]") then
+                local n = t:match("^(.+)%s*%[FREE%]")
+                if n then table.insert(out, {name=n:match("^%s*(.-)%s*$"), free=true, obj=g}) end
+            elseif t:find("%[%$") then
+                local n, p = t:match("^(.+)%s*%[%$([%d,]+)%]")
+                if n and p then
+                    p = tonumber((p:gsub(",","")))
+                    table.insert(out, {name=n:match("^%s*(.-)%s*$"), price=p, obj=g})
+                end
+            end
+        end
+    end
+    return out
+end
+
+-- VERIFIED internal keys from BoatInfo.lua (Modules/BoatInfo.lua):
+-- Display → internal key passed to CommF_:InvokeServer("BuyBoat", <key>)
+-- return codes: 1=ok, 0=no money, 2=spawn blocked, 3=no gamepass, 4=locked
+local function tryBuyBoatByName(name)
+    local BoatKeyMap = {
+        ["Dinghy"]            = "Dinghy",
+        ["Miracle"]           = "Miracle",
+        ["The Sentinel"]      = "The Sentinel",
+        ["Sentinel"]          = "The Sentinel",
+        ["Sloop"]             = "PirateSloop",       -- default pirate; marine users fallback below
+        ["Pirate Sloop"]      = "PirateSloop",
+        ["Marine Sloop"]      = "MarineSloop",
+        ["Brigade"]           = "PirateBrigade",     -- default pirate
+        ["Pirate Brigade"]    = "PirateBrigade",
+        ["Marine Brigade"]    = "MarineBrigade",
+        ["Grand Brigade"]     = "PirateGrandBrigade",
+        ["Pirate Grand Brigade"] = "PirateGrandBrigade",
+        ["Marine Grand Brigade"] = "MarineGrandBrigade",
+        ["Guardian"]          = "Guardian",
+        ["Lantern"]           = "Lantern",
+        ["Sleigh"]            = "Sleigh",
+        ["Beast Hunter"]      = "Beast Hunter",      -- VERIFIED with space
+        ["Galleon"]           = "Brig",              -- VERIFIED: display "Galleon" = internal "Brig"
+        ["Brig"]              = "Brig",
+        ["Steam Galleon"]     = "Steamship",         -- coming soon
+    }
+    local key = BoatKeyMap[name] or name
+    local ok, r, r2 = pcall(function() return X.CF("BuyBoat", key) end)
+    if ok then
+        if r == 1 then dbg("sea","BuyBoat OK: " .. key, true)
+        elseif r == 0 then dbg("sea","BuyBoat: not enough money", true)
+        elseif r == 2 then dbg("sea","BuyBoat: spawn obstructed", true)
+        elseif r == 3 then dbg("sea","BuyBoat: no gamepass", true)
+        elseif r == 4 then dbg("sea","BuyBoat: locked", true)
+        end
+    end
+    return r
+end
+
+-- VERIFIED boat repair flow from DialoguesList/Library.lua
+local function repairBoat()
+    local price, boatName = X.CF("RefitBoat", "Quote")
+    if typeof(price) ~= "number" or price <= 0 then
+        dbg("sea","RefitBoat quote invalid: " .. tostring(price), true)
+        return false
+    end
+    local r = X.CF("RefitBoat", "Refit", price)
+    if r == 1 then dbg("sea","boat repaired for $" .. price, true); return true end
+    if r == 0 then dbg("sea","repair: not enough money", true) end
+    if r == 2 then dbg("sea","repair: boat not docked here", true) end
+    if r == 3 then dbg("sea","repair: price changed, retry", true) end
+    if r == 4 then dbg("sea","repair: no refit needed", true); return true end
+    return false
+end
+
+-- fire proximity prompt on Boat Dealer NPC (opens shop)
+local function openBoatDealer()
+    for _, v in workspace:GetDescendants() do
+        if v:IsA("Model") and v.Name == "Boat Dealer" then
+            local pp = v:FindFirstChildWhichIsA("ProximityPrompt", true)
+            if pp then pcall(fireproximityprompt, pp); return true end
+        end
+    end
+    -- fallback: scan NPCs folder
+    local npcs = workspace:FindFirstChild("NPCs")
+    if npcs then
+        for _, v in npcs:GetDescendants() do
+            if v:IsA("ProximityPrompt") and v.Parent and v.Parent.Name:lower():find("boat") then
+                pcall(fireproximityprompt, v)
+                return true
+            end
+        end
+    end
+    return false
+end
+
+-- auto-click a boat button in shop GUI
+local function clickBoatButton(boatName)
+    for _, g in LP.PlayerGui:GetDescendants() do
+        if g:IsA("TextButton") and g.Text and g.Text:find(boatName) then
+            pcall(function() g.MouseButton1Click:Fire() end)
+            pcall(function() g.Activated:Fire() end)
+            task.wait(0.3)
+            -- then find "Confirm" button
+            for _, c in LP.PlayerGui:GetDescendants() do
+                if c:IsA("TextButton") and c.Text and c.Text:find("Confirm") then
+                    pcall(function() c.MouseButton1Click:Fire() end)
+                    pcall(function() c.Activated:Fire() end)
+                    return true
+                end
+            end
+            return true
+        end
+    end
+    return false
+end
+
+local function buyBoat(boatName)
+    boatName = boatName or "Brigade"
+    local sea = World.Current()
+    local spot = BoatSpawnBySea[sea]
+    if not spot then return end
+    dbg("sea","traveling to boat dealer @ " .. math.floor(spot.X) .. "," .. math.floor(spot.Z), true)
+    tweenWait(spot, S.TweenSpeed or 170)
+    task.wait(1)
+    -- method 1: fire ProximityPrompt to open shop, then click boat
+    if openBoatDealer() then
+        task.wait(0.8)
+        dbg("sea","shop opened, clicking " .. boatName, true)
+        if clickBoatButton(boatName) then
+            task.wait(1.5)
+        end
+    end
+    -- method 2: direct BuyBoat remote (fallback)
+    dbg("sea","firing BuyBoat remote for " .. boatName, true)
+    tryBuyBoatByName(boatName)
+    task.wait(2.5)  -- wait for boat to spawn in water
+    -- find boat + proper ServerSeat sit (NOT VehicleSeat:Sit — that blocks Driving.begin)
+    local b = myBoat()
+    if b and b:FindFirstChild("VehicleSeat") then
+        dbg("sea","tweening to boat seat", true)
+        tweenWait(b.VehicleSeat.Position + Vector3.new(0, 5, 0), S.TweenSpeed or 170)
+        stopTween()  -- clears travelMode -> collision restored before we land on the deck
+        task.wait(0.3)
+        -- proper ServerSeat flow via ensureSeated (fires RE/ServerSeat, waits for occupant attr)
+        if ensureSeated and ensureSeated() then
+            dbg("sea","sitting in boat (ServerSeat)", true)
+        else
+            -- fallback only if ServerSeat remote didn't exist
+            local _, _, h = getChar()
+            if h then
+                pcall(function() b.VehicleSeat:Sit(h) end)
+                dbg("sea","sitting in boat (VehicleSeat fallback)", true)
+            end
+        end
+    else
+        dbg("sea","boat not found in workspace yet", true)
+    end
+end
+local function tpToSeaBeast(sb)
+    local root = sb and sbRoot(sb)
+    if not root then return end
+    local water = workspace:FindFirstChild("Map") and workspace.Map:FindFirstChild("WaterBase-Plane")
+    if not water then return end
+    local a = Vector3.new(0, root.Position.Y, 0)
+    local b = Vector3.new(0, water.Position.Y, 0)
+    if (a - b).Magnitude <= 175 then
+        tweenWait(root.CFrame * CFrame.new(0, 60, 30), 300)
+    else
+        tweenWait(CFrame.new(root.Position.X, water.Position.Y + 60, root.Position.Z), 300)
+    end
+end
+
+--==[ SEA BEAST M1 ATTACK - fists work on sea beasts even without fruit ]==--
+-- M1 = basic punch, no skill cooldown, high frequency
+local function seaBeastM1(sb)
+    local root = sb and sbRoot(sb)
+    if not root then return false end
+    if (sbHealth(sb) or 0) <= 0 then return false end
+    -- unequip any tool (M1 works bare-fists on sea beast)
+    local c, _, h = getChar()
+    if (F.SeaWeapon or "All") ~= "All" then equipByTooltip(F.SeaWeapon) end
+    -- lock position above beast
+    local _, r = getChar()
+    if not r then return false end
+    local offset = Vector3.new(0, S.SeaHoverHeight or 14, 6)
+    local lock = RunService.Heartbeat:Connect(function()
+        local _, r2, h2 = getChar()
+        if r2 and sb and sb.Parent and root.Parent then
+            r2.CFrame = CFrame.new(root.Position + offset)
+            r2.AssemblyLinearVelocity = Vector3.new()
+        end
+        if h2 then h2.PlatformStand = true end
+    end)
+    -- M1 spam: RegisterAttack per punch
+    local maxTime = 60  -- max 1 min per beast
+    local t0 = tick()
+    while sb and sb.Parent and (sbHealth(sb) or 0) > 0 and (tick() - t0) < maxTime and not X.Killed do
+        pcall(function() getgenv().xSern_nativeAttack(root.Position) end)
+        task.wait(S.RaidPunchDelay or 0.05)
+    end
+    lock:Disconnect()
+    if h and h.Parent then h.PlatformStand = false end
+    task.spawn(ensureSeated)  -- back to the helm after the fight
+    if (sbHealth(sb) or 0) <= 0 and X.Webhook.events.seabeast ~= false then U.sendHook("Sea beast killed", sb.Name, 3066993) end
+    return (sbHealth(sb) or 0) <= 0
+end
+--==[ SEA PATROL - varies by event tier ]==--
+-- normal events (sea beasts I-III, terror shark, swan admiral, cursed cap, ghost ship):
+--   patrol between regular sea points, stay inside map bounds, normal sea level
+-- HIGH level events (Leviathan, Prehistoric, Kitsune fruit, Elder Kitsune, Cursed Pirate):
+--   patrol rough sea (far north) but CLAMPED - never over map edge (-54807 is edge)
+-- high sea level (6+) targets - clamped so we don't go over -54807 edge
+local SeaLevel6_Bounds = {minX=-40000, maxX=40000, minZ=-50000, maxZ=40000}  -- cap safe area
+
+-- Per-category high level event check (SCOPED: only matches real event entities)
+local HighLevelEvents, findHighLevelTarget
+do
+    HighLevelEvents = {
+        Leviathan      = {names={"Leviathan"},             flag="SeaEvt_Leviathan",    folders={"SeaBeasts","Enemies"}},
+        Prehistoric    = {names={"Prehistoric","Dinosaur","Magma Golem"}, flag="SeaEvt_Prehistoric",  folders={"SeaBeasts","Enemies"}},
+        KitsuneFruit   = {names={"Kitsune"},               flag="SeaEvt_KitsuneFruit", folders={"workspace"}, asFruit=true},
+        ElderKitsune   = {names={"Elder Kitsune"},         flag="SeaEvt_ElderKitsune", folders={"Enemies"}},
+        CursedPirate   = {names={"Cursed Pirate"},         flag="SeaEvt_CursedPirate", folders={"Enemies"}},
+        Frozen         = {names={"Frozen Guardian","Frost Beast","Frost Giant"}, flag="SeaEvt_Frozen", folders={"SeaBeasts","Enemies"}},
+    }
+    findHighLevelTarget = function()
+    for cat, def in pairs(HighLevelEvents) do
+        if F[def.flag] then
+            if def.asFruit then
+                -- VERIFIED: Kitsune Island spawns at workspace.Map.KitsuneIsland during Blue Moon
+                if cat == "KitsuneFruit" then
+                    local ki = findKitsuneIsland()
+                    if ki and isBlueMoon() then return ki, cat end
+                end
+                -- Kitsune fruit may also spawn as world fruit (fallback)
+                for _, v in workspace:GetChildren() do
+                    if (v:IsA("Tool") or v:IsA("Model")) and v.Name:find("Kitsune") and v.Name:find("Fruit") then
+                        return v, cat
+                    end
+                end
+            else
+                for _, folderName in def.folders do
+                    local folder = workspace:FindFirstChild(folderName)
+                    if folder then
+                        for _, v in folder:GetChildren() do
+                            if v:IsA("Model") then
+                                for _, n in def.names do
+                                    if v.Name:find(n) then
+                                        local hum = v:FindFirstChildWhichIsA("Humanoid")
+                                        if hum and hum.Health > 0 then return v, cat end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return nil, nil
+    end  -- findHighLevelTarget
+end  -- do block (HighLevelEvents)
+
+local function hasHighLevelEventActive()
+    local targets = {"Leviathan","Prehistoric","Kitsune","Elder","Cursed Pirate","Frozen","Frost"}
+    for _, name in targets do
+        if findEnemyContains(name) then return true, name end
+    end
+    local se = workspace:FindFirstChild("SeaEvents")
+    if se then
+        for _, v in safeChildren(se) do
+            for _, k in targets do if v.Name:find(k) then return true, v.Name end end
+        end
+    end
+    return false
+end
+local function clampSeaPos(p)
+    return Vector3.new(
+        math.clamp(p.X, SeaLevel6_Bounds.minX, SeaLevel6_Bounds.maxX), p.Y,
+        math.clamp(p.Z, SeaLevel6_Bounds.minZ, SeaLevel6_Bounds.maxZ)
+    )
+end
+-- ROCK AVOIDANCE: check if target is inside an island mesh (too close to land)
+local function isNearLand(pos)
+    -- raycast down to check if there's land close under water
+    local rp = RaycastParams.new()
+    rp.FilterType = Enum.RaycastFilterType.Include
+    rp.FilterDescendantsInstances = {workspace:FindFirstChild("Map"), workspace:FindFirstChild("_WorldOrigin")}
+    local ray = workspace:Raycast(pos + Vector3.new(0, 100, 0), Vector3.new(0, -300, 0), rp)
+    if ray and ray.Instance and ray.Position.Y > 0 then
+        return true  -- land above water
+    end
+    return false
+end
+local function safePatrolPos(target)
+    target = clampSeaPos(target)
+    -- if target lands on rocks, nudge away
+    for attempt = 1, 5 do
+        if not isNearLand(target) then return target end
+        -- nudge 500 studs away from land
+        target = target + Vector3.new(math.random(-1,1) * 500, 0, math.random(-1,1) * 500)
+        target = clampSeaPos(target)
+    end
+    return target
+end
+-- BOAT HEALTH CHECK
+local function boatHealth(b)
+    b = b or myBoat()
+    if not b then return nil, nil end
+    -- Boats carry a Health IntValue or NumberValue (confirmed via recon: Ship 2500/2500)
+    for _, v in b:GetDescendants() do
+        if (v:IsA("IntValue") or v:IsA("NumberValue")) and
+           (v.Name == "Health" or v.Name == "ShipHealth" or v.Name == "Hull") then
+            local maxv = v:GetAttribute("Max") or v.Parent:FindFirstChild("MaxHealth")
+            maxv = maxv and (typeof(maxv) == "Instance" and maxv.Value or maxv) or v.Value
+            return v.Value, maxv
+        end
+    end
+    -- fallback: scan for Humanoid (some boats)
+    local h = b:FindFirstChildWhichIsA("Humanoid", true)
+    if h then return h.Health, h.MaxHealth end
+    return nil, nil
+end
+
+-- VERIFIED: No DestroyBoat remote exists in Blox Fruits (checked all CommF_/RE calls)
+-- Boat can only be removed by: HP→0, or sailing away → despawn, or buying new (replaces old)
+-- This function just unsits player; buyBoat auto-replaces existing one
+local function destroyMyBoat()
+    local b = myBoat()
+    if not b then return end
+    task.wait(0.3)
+    local _, _, h = getChar()
+    if h and h.Sit then pcall(function() h.Sit = false end) end
+end
+
+-- BLOX FRUITS BOAT: "VehicleSeat" is a plain Part, not a real VehicleSeat class.
+-- Find real Seat instance; if none, we glue character to the seat Part via CFrame lock.
+local function findRealSeat(b)
+    -- PRIORITY: Helm (driver) seat first, avoid Cannon/Harpoon
+    for _, v in b:GetDescendants() do
+        if (v:IsA("VehicleSeat") or v:IsA("Seat")) then
+            local role = v:GetAttribute("ServerSeatRole")
+            if role == "Helm" or role == nil then
+                -- VehicleSeat without role = default driver
+                if v:IsA("VehicleSeat") then return v, true end
+            end
+        end
+    end
+    -- fallback: any VehicleSeat
+    for _, v in b:GetDescendants() do
+        if v:IsA("VehicleSeat") then
+            local role = v:GetAttribute("ServerSeatRole")
+            if role ~= "Cannon" and role ~= "Harpoon" then return v, true end
+        end
+    end
+    -- last resort
+    local vs = b:FindFirstChild("VehicleSeat")
+    return vs, vs and vs:IsA("VehicleSeat")
+end
+
+-- VERIFIED from ServerSeatController/LocalSeat.lua:261 — RE/ServerSeat:FireServer("Sit", seatPart)
+-- The seat part is tagged "ServerSeat" (CollectionService). Server validates proximity
+-- and sets ServerSeatOccupant attribute. BoatController.Driving.refresh() sees this
+-- and begins the Input loop → our hook gets called → boat drives.
+-- CRITICAL: Driving.begin needs BOTH view (from snapshot) AND occupant. If we sit before
+-- snapshot arrives, begin bails out. We must force refresh after view arrives.
+local ServerSeatRE = RS:FindFirstChild("Modules") and RS.Modules:FindFirstChild("Net")
+    and RS.Modules.Net:FindFirstChild("RE/ServerSeat")
+    or RS:FindFirstChild("Remotes") and RS.Remotes:FindFirstChild("ServerSeat")
+
+-- force Driving to re-check after sitting
+getgenv().xSern_forceDriveBegin = (function()
+    local DrivingMod, BoatsMod, BoatCtrl
+    pcall(function()
+        DrivingMod = require(RS.Controllers.BoatController.Driving)
+        BoatsMod = require(RS.Controllers.BoatController.Boats)
+        BoatCtrl = require(RS.Controllers.BoatController)
+    end)
+    return {
+        force = function(boat)
+            if not boat or not DrivingMod or not BoatsMod then return false end
+            -- check if already driving
+            if BoatCtrl and BoatCtrl.getDrivenBoat and BoatCtrl.getDrivenBoat() == boat then
+                return true
+            end
+            -- get boat config via fromModel
+            local cfg = BoatsMod.fromModel and BoatsMod.fromModel(boat) or (BoatsMod.byModel and BoatsMod.byModel[boat])
+            if not cfg then return false end
+            -- wait for view (snapshot) to arrive, up to 5s
+            local t0 = tick()
+            while not cfg.view and tick() - t0 < 5 do task.wait(0.1) end
+            if not cfg.view then return false end
+            -- force Driving.refresh which calls begin if conditions met
+            pcall(function() DrivingMod.refresh(cfg) end)
+            task.wait(0.1)
+            -- if begin didn't fire, force it manually
+            if BoatCtrl.getDrivenBoat() ~= boat then
+                pcall(function() DrivingMod.begin(cfg) end)
+                task.wait(0.1)
+            end
+            return BoatCtrl.getDrivenBoat() == boat
+        end,
+        isDriving = function(boat)
+            if not BoatCtrl or not BoatCtrl.getDrivenBoat then return false end
+            return BoatCtrl.getDrivenBoat() == boat
+        end,
+    }
+end)()
+local function findServerSeatPart(b)
+    -- PRIORITY 1: ServerSeat-tagged part with ServerSeatRole == "Helm" (driver seat)
+    for _, p in b:GetDescendants() do
+        if p:IsA("BasePart") and p:HasTag("ServerSeat") then
+            local role = p:GetAttribute("ServerSeatRole")
+            if role == "Helm" then return p end
+        end
+    end
+    -- PRIORITY 2: VehicleSeat (native driver seat)
+    local vs = b:FindFirstChild("VehicleSeat", true)
+    if vs and vs:IsA("VehicleSeat") then return vs end
+    -- PRIORITY 3: ServerSeat without specific role (avoid Cannon/Harpoon)
+    for _, p in b:GetDescendants() do
+        if p:IsA("BasePart") and p:HasTag("ServerSeat") then
+            local role = p:GetAttribute("ServerSeatRole")
+            if role ~= "Cannon" and role ~= "Harpoon" then return p end
+        end
+    end
+    return vs  -- last resort
+end
+ensureSeated = function()
+    local b = myBoat(); if not b then return false end
+    local _, r, h = getChar()
+    if not h or not r then return false end
+    -- CORRECT METHOD: fire ServerSeat RE with seat part
+    local seatPart = findServerSeatPart(b)
+    if seatPart then
+        -- FAST EXIT: already sitting? don't re-attempt (causes visible kicks every retry cycle)
+        local occId = seatPart:GetAttribute("ServerSeatOccupant")
+        if occId == LP.UserId then return true end
+        -- also check VehicleSeat occupancy as fallback (patch may use native seat occupant)
+        local vs = b:FindFirstChild("VehicleSeat")
+        if vs and vs:IsA("VehicleSeat") and vs.Occupant == h and h.Sit then
+            return true  -- VehicleSeat:Sit already took, don't retry ServerSeat
+        end
+        -- no sit active → try ServerSeat flow once (not 5 retries, prevents visible kick spam)
+        pcall(function() h.Sit = false end)
+        task.wait(0.1)
+        if ServerSeatRE then
+            -- single attempt: teleport + fire remote + wait. no retries (prevents kick-loop visual)
+            pcall(function()
+                r.CFrame = seatPart.CFrame + Vector3.new(0, 4, 0)  -- drop into seat, never inside the deck
+                r.AssemblyLinearVelocity = Vector3.zero
+            end)
+            task.wait(0.25)
+            pcall(function() ServerSeatRE:FireServer("Sit", seatPart) end)
+            task.wait(0.3)
+            occId = seatPart:GetAttribute("ServerSeatOccupant")
+            if occId == LP.UserId then
+                dbg("sea", "ServerSeat OK", true)
+                X._seatedAt = tick()
+                if getgenv().xSern_forceDriveBegin then
+                    local ok = getgenv().xSern_forceDriveBegin.force(b)
+                    dbg("sea", "forceDrive=" .. tostring(ok), true)
+                end
+                return true
+            end
+            -- ServerSeat didn't take; fall through to VehicleSeat fallback below
+        end
+        -- fallback to real seat if VehicleSeat
+        if seatPart:IsA("VehicleSeat") or seatPart:IsA("Seat") then
+            pcall(function() seatPart:Sit(h) end)
+            task.wait(0.05)
+            return seatPart.Occupant == h
+        end
+        return occId == LP.UserId
+    end
+    -- last resort: original fallback (works for cannon/harpoon seats)
+    local seat, isRealSeat = findRealSeat(b)
+    if not seat then return false end
+    if isRealSeat then
+        if seat.Occupant == h then return true end
+        pcall(function() seat:Sit(h) end)
+        task.wait(0.05)
+        return seat.Occupant == h
+    else
+        pcall(function() r.CFrame = seat.CFrame * CFrame.new(0, 2, 0) end)
+        local existing = r:FindFirstChild("BoatSeatWeld")
+        if not existing then
+            local w = Instance.new("WeldConstraint")
+            w.Name = "BoatSeatWeld"
+            w.Part0 = seat
+            w.Part1 = r
+            w.Parent = r
+        end
+        pcall(function() h.Sit = true end)
+        return true
+    end
+end
+
+-- BOAT MOVE — ANCHOR TRICK: prevents server physics correction + real CFrame move
+-- key: anchor Engine → set CFrame → unanchor. all welded parts (hull, sail, seat) follow.
+local function pickBoatPivot(b)
+    return b:FindFirstChild("Engine") or b.PrimaryPart or b:FindFirstChild("VehicleSeat")
+end
+
+-- WORLD EDGE: hard-clamp so boat NEVER sails off the map
+-- Sea 3 real bounds from reverse dump (farthest locations verified):
+--   X: -22710 to 29523  (Hell/Heaven Dim to Ancient Clock)
+--   Z: -14767 to 16000  (Sea of Treats to Trial of Speed)
+-- World bounds — accommodates verified sea level 6 center at X=-50212, Z=-12279
+-- Edge of map ~ -55000 X, extrapolated from sea level progression
+local WorldBounds = {minX=-55000, maxX=29000, minZ=-20000, maxZ=20000}
+-- EDGE GUARD: boat may never plan or drive outside these (inset from WorldBounds). The Leviathan spawn centre
+-- (-50212, -12279, user-verified) stays inside. Tune with the "Map edge margin" slider.
+local function edgeSafe(p, margin)
+    margin = margin or (S.EdgeMargin or 2500)
+    return p.X > WorldBounds.minX + margin and p.X < WorldBounds.maxX - margin
+       and p.Z > WorldBounds.minZ + margin and p.Z < WorldBounds.maxZ - margin
+end
+local function clampWorld(p)
+    return Vector3.new(
+        math.clamp(p.X, WorldBounds.minX, WorldBounds.maxX),
+        p.Y,
+        math.clamp(p.Z, WorldBounds.minZ, WorldBounds.maxZ)
+    )
+end
+
+-- SEA LEVELS 1-6: concentric rings around Tiki (-16642, 213, 435) verified from dump
+-- Phase 1: straight DUE EAST from Tiki until reaching sea level radius
+-- Phase 2: circle AROUND that ring at the same radius
+-- USER-VERIFIED exact coords per sea level (read from in-game HUD position display)
+local SeaLevelCenters = {
+    [1] = Vector3.new(-24338, 77,   1181),
+    [2] = Vector3.new(-28018, 79,    472),
+    [3] = Vector3.new(-31580, 74,  -1032),
+    [4] = Vector3.new(-35828, 41,  -2984),
+    [5] = Vector3.new(-40712, 87,  -5522),
+    [6] = Vector3.new(-50212, 127,-12279),
+}
+--==[ DANGER FIELD — VERIFIED ReplicatedStorage.DangerDistance + Util.GetDangerLevel (U31 dump) ]==--
+-- DangerDistance returns function(pos) -> danger value on the game's own field (client fetches landmarks via
+-- Remotes.DangerDistance once). GetDangerLevel(v).level: 1=None(0-80) 2=Low 3=Medium 4=High 5=Extreme 6=Crazy 7=????(500+)
+-- ASSUMPTION (checked at runtime, see "Danger Probe"): server's LP.DangerLevel attribute uses the same scale.
+local Danger = {field=nil, getLevel=nil, loading=false, cache=nil}
+local function dangerReady()
+    if Danger.field then return true end
+    if not Danger.loading then
+        Danger.loading = true
+        task.spawn(function()  -- require yields on InvokeServer; never block the caller
+            pcall(function() Danger.getLevel = require(RS.Util.GetDangerLevel) end)
+            pcall(function() Danger.field = require(RS.DangerDistance) end)
+            dbg("danger", "field loaded=" .. tostring(Danger.field ~= nil and Danger.getLevel ~= nil), true)
+        end)
+    end
+    return false
+end
+local function dangerLevelAt(pos)
+    if not dangerReady() or not Danger.getLevel then return nil end
+    local ok, v = pcall(Danger.field, Vector3.new(pos.X, 0, pos.Z))
+    if not ok or type(v) ~= "number" or v ~= v then return nil end
+    return Danger.getLevel(v).level, v
+end
+-- nearest open-water point (from `from`) whose level >= want; 24 bearings x rings of 1500 studs up to 18000
+local function findDangerTarget(want, from, exact)
+    local best, bestD
+    for ring = 1, 12 do
+        local r = ring * 1500
+        for i = 0, 23 do
+            local a = i * math.pi / 12
+            local p = clampWorld(Vector3.new(from.X + math.cos(a) * r, from.Y, from.Z + math.sin(a) * r))
+            local lvl = dangerLevelAt(p)
+            if lvl and ((exact and lvl == want) or (not exact and lvl >= want)) and not isNearLand(p) then
+                local d = (Vector3.new(p.X, 0, p.Z) - Vector3.new(from.X, 0, from.Z)).Magnitude
+                if d > 400 and (not bestD or d < bestD) then best, bestD = p, d end
+            end
+        end
+        if best then return best, bestD end  -- first ring that has a hit = nearest
+    end
+    return nil
+end
+getgenv().xSern_Danger = {levelAt = dangerLevelAt, find = findDangerTarget}
+-- v6.3: GRADIENT steering on the game's danger field (fixes "reaches L4 then U-turns into Tiki").
+-- Band for wanted game level k = [T[k], T[k+1]) with T = GetDangerLevel thresholds. Below band -> climb the
+-- field, above -> descend, inside -> follow the iso-line (prefer mid-band). Strong heading continuity and a
+-- hard ban on >110 deg turns, so the boat never reverses toward the island it just left.
+local function dangerSailTarget(uiLevel, boatPos, tag)
+    -- CORRECTED: DangerDistance(pos) is a DISTANCE-to-landmark field (studs), NOT danger points.
+    -- Current level comes ONLY from the server attribute (same value the compass shows).
+    local want = math.clamp((uiLevel or 3) + 1, 2, 7)
+    local cur = getDangerLevel()            -- attribute, thresholds 0/80/160/240/300/400/500 -> 1..7
+    local _, v0 = dangerLevelAt(boatPos)    -- distance from land here
+    if not v0 then return nil end
+    -- learn where each level starts on the land-distance field (min field value seen at that attr level)
+    X._dLo = X._dLo or {}
+    if cur >= 1 and (not X._dLo[cur] or v0 < X._dLo[cur]) then X._dLo[cur] = v0 end
+    -- in-zone target value: middle of the band if next level's start is known, else go DEPTH past the entry edge
+    local goalV
+    if cur == want then
+        local lo = X._dLo[want] or v0
+        local hi = X._dLo[want + 1]
+        goalV = hi and (lo + hi) / 2 or (lo + (S.DangerDepth or 2500))
+    end
+    X._dGoal = goalV
+    local key = "_dDir_" .. tag
+    local prev = X[key]
+    local best, bestScore, fallback, fbScore
+    for i = 0, 23 do
+        local ang = i * math.pi / 12
+        local dir = Vector3.new(math.cos(ang), 0, math.sin(ang))
+        local p = boatPos + dir * 1200
+        local _, v = dangerLevelAt(p)
+        if v and edgeSafe(p) and not isNearLand(p) then
+            local score
+            if cur < want then score = v - v0          -- too safe: move away from land
+            elseif cur > want then score = v0 - v      -- too dangerous: move toward land
+            else score = -math.abs(v - goalV) end      -- right level: steer to band middle / deep inside, then follow it
+            local dot = prev and dir:Dot(prev) or 1
+            score = score + 30 * dot
+            if not fbScore or score > fbScore then fallback, fbScore = dir, score end
+            if dot > -0.34 and (not bestScore or score > bestScore) then best, bestScore = dir, score end
+        end
+    end
+    local dir = best or fallback
+    if not dir then return nil end
+    -- low-pass the heading so it can't snap between ticks
+    if prev then dir = (prev * 0.6 + dir * 0.4); dir = dir.Magnitude > 0.01 and dir.Unit or prev end
+    X[key] = dir
+    return clampWorld(boatPos + dir * 1500), cur, want, v0
+end
+
+local function seaLevelEntry(level)
+    return SeaLevelCenters[math.clamp(level or 3, 1, 6)]
+end
+-- phase 2 (ring circle): 8 points evenly around the ring at the radius
+-- Ring = tight circle around exact user-verified sea level center
+-- Keep Y from center coord (ground/water level at that coord varies)
+-- Radius 1200 so we stay well INSIDE the sea level zone, never past the center
+local function seaLevelRing(level)
+    local center = seaLevelEntry(level)
+    local r = 1200
+    local points = {}
+    for i = 1, 6 do
+        local angle = (i - 1) * (math.pi * 2 / 6)
+        points[i] = Vector3.new(
+            center.X + math.cos(angle) * r,
+            center.Y,  -- use exact Y from user-verified center
+            center.Z + math.sin(angle) * r
+        )
+    end
+    return points
+end
+
+--==[ BOAT HACKS v2 — DEEP RESEARCH IMPLEMENTATION ]==--
+-- From Boats.lua line 211: Object.Anchored = Object ~= Data.root or Data.poseMotor == nil
+-- → ALL boat parts anchored except root. AssemblyLinearVelocity on anchored parts = NO-OP
+-- SOLUTION: 3 combined approaches
+--  A) Hook BoatController.Input module → force throttle=127 → game sends to server
+--  B) Modify stats.maxSpeedTo via __index → server simulates at custom speed
+--  C) NoCollisionConstraint between character and every boat descendant → true noclip
+
+local BoatHack = {
+    installed = false,
+    sailTarget = nil,        -- target Vector3 for auto-sail, or nil for manual
+    autoSteer = false,       -- true during tweenBoat, false during manual drive
+    inputHooked = false,
+    statsHooked = {},        -- boat.id → original maxSpeedTo for restore
+    noclipConns = {},        -- part → PropertyChangedSignal conn (keeps CanCollide=false)
+    renderConn = nil,
+    logTick = 0,
+    logInterval = 1.0,       -- debug every 1s
+}
+-- expose to getgenv so WASDMacro closure can reach it
+getgenv().xSern_BoatHack = BoatHack
+
+--==[ LOCALSEAT PATCH - stop game from unseating us ]==--
+-- The game's LocalSeat has a Humanoid.Sit PropertyChangedSignal that:
+--   if Humanoid.Sit AND Config.standPending AND NOT Config.seated:
+--       Humanoid.Sit = false  (kicks us)
+-- Fix: patch Config.seated=true via debug.getupvalue on LocalSeat module funcs
+getgenv().xSern_patchLocalSeat = (function()
+    local LocalSeat
+    local patched = false
+    local function tryPatch()
+        if patched then return true end
+        local ok, mod = pcall(function()
+            return require(RS.Controllers.ServerSeatController.LocalSeat)
+        end)
+        if not ok or not mod then return false end
+        LocalSeat = mod
+        -- Find Config via debug.getupvalues on any module function
+        local target_fn = mod.start or mod.onApproved or mod.onReleased
+        if not target_fn then return false end
+        local Config
+        for i = 1, 30 do
+            local ok2, name, val = pcall(debug.getupvalue, target_fn, i)
+            if not ok2 or name == nil then break end
+            if type(val) == "table" and (val.seated ~= nil or val.standPending ~= nil or val.humanoid ~= nil) then
+                Config = val
+                break
+            end
+        end
+        if not Config then return false end
+        getgenv().xSern_LocalSeatConfig = Config
+        patched = true
+        return true
+    end
+    return {
+        tryPatch = tryPatch,
+        -- Set standPending=false → neither kick path fires:
+        --   Sit signal: if Sit AND standPending AND NOT seated → nope, standPending=false
+        --   StateChanged: if Seated AND seated → nope, seated stays false
+        --   Sit signal: if NOT Sit AND seated → nope, seated=false
+        killKick = function()
+            if not tryPatch() then return false end
+            local c = getgenv().xSern_LocalSeatConfig
+            if c then
+                c.standPending = false
+                c.pending = nil
+                c.hopPending = false
+                -- Config.seated stays false; game then doesn't try to stop us
+                return true
+            end
+            return false
+        end,
+    }
+end)()
+-- apply patch at startup
+task.spawn(function()
+    for i = 1, 10 do
+        if getgenv().xSern_patchLocalSeat.tryPatch() then
+            break
+        end
+        task.wait(0.5)
+    end
+end)
+
+-- deep debug: throttled so we don't spam
+local function bdbg(tag, msg)
+    local now = tick()
+    if now - BoatHack.logTick < BoatHack.logInterval then return end
+    BoatHack.logTick = now
+    -- only log critical tags (filter out state/stats spam)
+    if tag == "state" or tag == "stats" then return end
+    dbg("boat", "[" .. tag .. "] " .. msg, true)
+end
+
+-- A) HOOK Input.sample() to always return max throttle + steer-to-target
+local function hookInputModule()
+    if BoatHack.inputHooked then return end
+    local ok, InputMod = pcall(function()
+        return require(RS:WaitForChild("Controllers",5):WaitForChild("BoatController",5):WaitForChild("Input",5))
+    end)
+    if not ok or not InputMod then
+        dbg("boat","INPUT HOOK FAILED: " .. tostring(InputMod), true)
+        return false
+    end
+    dbg("boat","Input module acquired: " .. type(InputMod), true)
+    -- IDEMPOTENT HOOK: use getgenv flag to find REAL original across re-executes
+    if getgenv().xSern_realOrigSample then
+        -- real original already captured in a previous execute, restore it
+        InputMod.sample = getgenv().xSern_realOrigSample
+        InputMod.sampleAxes = getgenv().xSern_realOrigSampleAxes
+    else
+        -- first time ever: whatever's in InputMod.sample IS the real original
+        getgenv().xSern_realOrigSample = InputMod.sample
+        getgenv().xSern_realOrigSampleAxes = InputMod.sampleAxes
+    end
+    BoatHack._origSample = getgenv().xSern_realOrigSample
+    BoatHack._origSampleAxes = getgenv().xSern_realOrigSampleAxes
+    -- Update 31 Input.lua: sample() = {throttle=Sim.encodeAxis(t), steer=Sim.encodeAxis(s), boost=isBoostHeld()}
+    -- and Driving.produce calls Input.sample() through the module table. We override ONLY sampleAxes()
+    -- (decoded -1..1) so the game's own encodeAxis keeps the wire format correct. sample() stays original.
+    local function computeAxes()
+        local throttle, steer = 127, 0
+        if (X._reverseUntil or 0) > tick() then return -1, 0 end  -- back straight off a rock
+        if BoatHack.sailTarget and BoatHack.autoSteer then
+            local b = myBoat()
+            if b then
+                local engine = b:FindFirstChild("Engine") or b.PrimaryPart
+                if engine then
+                    local cur = engine.Position
+                    local look = engine.CFrame.LookVector
+                    -- TIKI EXIT: als nog in sluis → stuur naar tiki waypoint ipv sea target
+                    local effTargetVec = BoatHack.sailTarget
+                    if getgenv().xSern_tikiExit and getgenv().xSern_tikiExit.getActiveWaypoint then
+                        local wp = getgenv().xSern_tikiExit.getActiveWaypoint(cur)
+                        if wp then effTargetVec = wp end
+                    end
+                    -- EDGE GUARD (highest priority after the sluice): outside the safe box -> steer to box centre
+                    if not edgeSafe(cur) then
+                        effTargetVec = Vector3.new((WorldBounds.minX + WorldBounds.maxX) / 2, cur.Y, (WorldBounds.minZ + WorldBounds.maxZ) / 2)
+                        if (X._edgeLog or 0) + 3 < tick() then X._edgeLog = tick(); dbg("sail", "EDGE GUARD: too close to map edge, turning inward", true) end
+                    end
+                    -- BASELINE: direct steer toward target via cross product (works for any angle)
+                    local toTgt = Vector3.new(effTargetVec.X - cur.X, 0, effTargetVec.Z - cur.Z)
+                    local toTgtUnit = toTgt.Magnitude > 0 and toTgt.Unit or Vector3.new(0,0,-1)
+                    local baseCross = look.X * toTgtUnit.Z - look.Z * toTgtUnit.X
+                    local baseDot = look.X * toTgtUnit.X + look.Z * toTgtUnit.Z
+                    local baseAngErr = math.atan2(baseCross, baseDot)
+                    -- OBSTACLE AVOIDANCE: 7 rays ±60°, detect and deflect only
+                    -- v6.4 OBSTACLE SCAN — only real, solid, above-water geometry counts:
+                    --  * horizontal rays (flattened heading) at 3 heights above the waterline, so bow pitch can't aim at the sea floor
+                    --  * Include-filter = workspace.Map + Terrain only (no boats, players, NPCs, sea beasts, collider zones)
+                    --  * a hit counts only if: CanCollide, Transparency < 0.9, hit point above water+2, surface normal not "floor-like"
+                    --  * side choice is sticky for 2s (no left/right flip-flop), and it only overrides when the path AHEAD is blocked
+                    local function obstScan()
+                        local flat = Vector3.new(look.X, 0, look.Z)
+                        if flat.Magnitude < 0.01 then return 0, false end
+                        flat = flat.Unit
+                        local rp = RaycastParams.new()
+                        rp.FilterType = Enum.RaycastFilterType.Include
+                        local inc = {workspace.Terrain}
+                        local map = workspace:FindFirstChild("Map")
+                        if map then inc[2] = map end
+                        rp.FilterDescendantsInstances = inc
+                        rp.IgnoreWater = true
+                        local waterY = cur.Y
+                        local wb = map and map:FindFirstChild("WaterBase-Plane")
+                        if wb then waterY = wb.Position.Y + wb.Size.Y / 2 end
+                        -- VERIFIED (workspace_tree): sea rocks live in Map.SeaScenery (SeaFormationRocks is filled at runtime
+                        -- by RockGenerator). Boat sim uses its own colliders, so scenery counts even if CanCollide=false.
+                        local scenery = map and map:FindFirstChild("SeaScenery")
+                        local function solidHit(h, minY)
+                            if not h or not h.Instance then return false end
+                            local inst = h.Instance
+                            if inst:IsA("BasePart") then
+                                local isScenery = scenery and inst:IsDescendantOf(scenery)
+                                if inst.Transparency >= 0.9 then return false end
+                                if not inst.CanCollide and not isScenery then return false end
+                                local nm = inst.Name:lower()
+                                if nm:find("water") or nm:find("ocean") or nm:find("collider") or nm:find("zone") then return false end
+                            end
+                            if h.Position.Y < waterY + (minY or 2) then return false end
+                            if h.Normal.Y > 0.8 then return false end  -- a floor/beach top, not a wall in front of us
+                            return true
+                        end
+                        -- hull width: rays from port, centre and starboard so rocks beside the centre line are seen
+                        local hw = 20
+                        pcall(function() local e = b:GetExtentsSize(); hw = math.clamp(math.min(e.X, e.Z) / 2 + 8, 12, 45) end)
+                        local function clearance(dir, len)
+                            local best = len
+                            local perp = Vector3.new(-dir.Z, 0, dir.X)
+                            for _, off in ipairs({-hw, 0, hw}) do
+                            for _, hgt in ipairs({1.5, 4, 12, 25}) do  -- 1.5 = low rocks just above the surface
+                                local origin = Vector3.new(cur.X, waterY + hgt, cur.Z) + perp * off
+                                local h = workspace:Raycast(origin, dir * len, rp)
+                                if solidHit(h, hgt < 2 and 0.5 or 2) then best = math.min(best, (h.Position - origin).Magnitude) end
+                            end
+                            end
+                            return best
+                        end
+                        local function rot(deg)
+                            local r = math.rad(deg); local c, s2 = math.cos(r), math.sin(r)
+                            return Vector3.new(flat.X * c - flat.Z * s2, 0, flat.X * s2 + flat.Z * c)
+                        end
+                        -- look-ahead scales with speed: react ~6 s before contact, never under 250 studs
+                        local spd = 0
+                        pcall(function() local v = engine.AssemblyLinearVelocity; spd = Vector3.new(v.X, 0, v.Z).Magnitude end)
+                        local BLOCK = math.clamp(spd * 6, 250, 600)
+                        local LEN = BLOCK + 150
+                        local ahead = math.min(clearance(flat, LEN), clearance(rot(-8), LEN), clearance(rot(8), LEN))
+                        BoatHack._ahead, BoatHack._block = ahead, BLOCK
+                        if ahead >= BLOCK then BoatHack._avoidSide = nil; return 0, false end
+                        -- sticky side
+                        if BoatHack._avoidSide and tick() - BoatHack._avoidAt < 2 then
+                            return BoatHack._avoidSide * math.rad(80), true
+                        end
+                        local left, right = 0, 0
+                        for _, d in ipairs({25, 45, 70}) do
+                            left = left + clearance(rot(-d), LEN)
+                            right = right + clearance(rot(d), LEN)
+                        end
+                        local side = (left > right) and -1 or 1
+                        BoatHack._avoidSide, BoatHack._avoidAt = side, tick()
+                        dbg("sail", ("OBSTACLE ahead %.0f studs -> turn %s (L%.0f/R%.0f)"):format(ahead, side < 0 and "left" or "right", left, right), true)
+                        return side * math.rad(80), true  -- hard turn (full rudder)
+                    end
+                    local inTiki = effTargetVec ~= BoatHack.sailTarget  -- following recorded sluice path
+                    local obstAng, nearBlock = 0, false
+                    if not inTiki then obstAng, nearBlock = obstScan() end
+                    -- combine: obstacle deflection overrides baseline if blocked
+                    local bestAng = nearBlock and obstAng or baseAngErr
+                    local to = toTgt
+                    if to.Magnitude > 100 then
+                        -- PROPER RAYCAST FAN: steer naar bestAng van fanScan (al berekend)
+                        -- bestAng is de hoek offset van huidige look die geeft beste clear+alignment
+                        -- positief bestAng = naar rechts draaien, negatief = naar links
+                        steer = math.clamp(math.floor(bestAng * 4 / math.pi * 127), -127, 127)
+                        -- angleErr voor debug log
+                        local toEff = Vector3.new(effTargetVec.X - cur.X, 0, effTargetVec.Z - cur.Z)
+                        local toEffUnit = toEff.Magnitude > 0 and toEff.Unit or Vector3.new(0,0,-1)
+                        local cross = look.X * toEffUnit.Z - look.Z * toEffUnit.X
+                        local dot = look.X * toEffUnit.X + look.Z * toEffUnit.Z
+                        local angleErr = math.atan2(cross, dot)
+                        if nearBlock then
+                            -- brake harder the closer the rock: 60% of look-ahead -> half throttle, 30% -> reverse
+                            local r = (BoatHack._ahead or 0) / math.max(BoatHack._block or 1, 1)
+                            throttle = (r < 0.3 and -60) or (r < 0.6 and 40) or 90
+                        end
+                    else
+                        throttle = 60
+                        steer = 0
+                    end
+                    -- occasional debug log (every ~2s) so we can verify in game
+                    if (X._lastSteerLog or 0) + 2 < tick() then
+                        X._lastSteerLog = tick()
+                        dbg("sail", string.format("steer=%d thr=%d | look(%.2f,%.2f) to(%.2f,%.2f) ang=%.2f",
+                            steer, throttle, look.X, look.Z,
+                            (BoatHack.sailTarget.X - cur.X), (BoatHack.sailTarget.Z - cur.Z),
+                            math.deg(math.atan2(look.Z * (BoatHack.sailTarget.X - cur.X) - look.X * (BoatHack.sailTarget.Z - cur.Z),
+                                                look.X * (BoatHack.sailTarget.X - cur.X) + look.Z * (BoatHack.sailTarget.Z - cur.Z)))), true)
+                    end
+                end
+            end
+        elseif F.BoatBoost then
+            if UIS:IsKeyDown(Enum.KeyCode.W) then throttle = 127
+            elseif UIS:IsKeyDown(Enum.KeyCode.S) then throttle = -127
+            else throttle = 0 end
+            if UIS:IsKeyDown(Enum.KeyCode.A) then steer = -127
+            elseif UIS:IsKeyDown(Enum.KeyCode.D) then steer = 127
+            else steer = 0 end
+        end
+        return math.clamp(throttle / 127, -1, 1), math.clamp(steer / 127, -1, 1)
+    end
+    InputMod.sampleAxes = function(...)
+        if X.Killed or (not F.BoatBoost and not BoatHack.sailTarget) then
+            return BoatHack._origSampleAxes(...)
+        end
+        local ok, t, st = pcall(computeAxes)
+        if not ok then return BoatHack._origSampleAxes(...) end
+        return t, st
+    end
+    BoatHack.inputHooked = true
+    BoatHack._inputMod = InputMod
+    dbg("boat","INPUT HOOK OK — sampleAxes() overridden (U31 encodeAxis path kept)", true)
+    return true
+end
+
+local function unhookInputModule()
+    if not BoatHack.inputHooked or not BoatHack._inputMod then return end
+    BoatHack._inputMod.sample = BoatHack._origSample
+    BoatHack._inputMod.sampleAxes = BoatHack._origSampleAxes
+    BoatHack.inputHooked = false
+    dbg("boat","INPUT HOOK removed", true)
+end
+
+-- B) MODIFY stats.maxSpeedTo via Boats module interception
+local function hookStatsForBoat()
+    local ok, BoatsCtrl = pcall(function()
+        return require(RS:WaitForChild("Controllers",5):WaitForChild("BoatController",5):WaitForChild("Boats",5))
+    end)
+    if not ok or not BoatsCtrl then
+        dbg("boat","STATS HOOK FAILED: " .. tostring(BoatsCtrl), true)
+        return
+    end
+    -- iterate all tracked boats and force max speed
+    local count = 0
+    for id, data in pairs(BoatsCtrl.byId or {}) do
+        local view = data.view
+        local stats = view and view.stats
+        if stats then
+            if BoatHack.statsHooked[id] == nil then
+                BoatHack.statsHooked[id] = stats.maxSpeedTo or 100
+            end
+            local wanted = S.BoatSpeed or 300
+            pcall(function()
+                stats.maxSpeedTo = wanted
+                stats.maxSpeedFrom = wanted
+                stats.rampTicks = 0  -- no ramp up
+                stats.rampStart = 0
+            end)
+            count = count + 1
+        end
+        -- also check predictor
+        if data.predictor and data.predictor.stats then
+            pcall(function()
+                data.predictor.stats.maxSpeedTo = S.BoatSpeed or 300
+                data.predictor.stats.maxSpeedFrom = S.BoatSpeed or 300
+                data.predictor.stats.rampTicks = 0
+            end)
+        end
+    end
+    if count > 0 then bdbg("stats", "patched " .. count .. " boats @ " .. (S.BoatSpeed or 300)) end
+end
+
+-- C) TRUE NOCLIP via CollisionGroup: boat passes through terrain/rocks but char still collides with deck
+local PhysicsService = game:GetService("PhysicsService")
+pcall(function() PhysicsService:RegisterCollisionGroup("xSernBoat") end)
+pcall(function() PhysicsService:RegisterCollisionGroup("xSernPlayer") end)
+-- boat won't collide with terrain (Default) but WILL collide with player
+pcall(function() PhysicsService:CollisionGroupSetCollidable("xSernBoat", "Default", false) end)
+pcall(function() PhysicsService:CollisionGroupSetCollidable("xSernBoat", "xSernPlayer", true) end)
+pcall(function() PhysicsService:CollisionGroupSetCollidable("xSernPlayer", "Default", true) end)
+-- apply xSernPlayer group to character parts (heartbeat loop)
+trackThread(task.spawn(function()
+    while not X.Killed do
+        task.wait(1)
+        if F.BoatNoclip then
+            local c = LP.Character
+            if c then
+                for _, p in c:GetDescendants() do
+                    if p:IsA("BasePart") then
+                        pcall(function() p.CollisionGroup = "xSernPlayer" end)
+                    end
+                end
+            end
+        end
+    end
+end))
+local function noclipBoat(b, enable)
+    if not b then return end
+    local count = 0
+    for _, p in b:GetDescendants() do
+        if p:IsA("BasePart") then
+            if enable then
+                if not BoatHack.noclipConns[p] then
+                    -- use CollisionGroup instead of CanCollide (keeps player collision)
+                    pcall(function() p.CollisionGroup = "xSernBoat" end)
+                    BoatHack.noclipConns[p] = p:GetPropertyChangedSignal("CollisionGroup"):Connect(function()
+                        if F.BoatNoclip and p.CollisionGroup ~= "xSernBoat" then
+                            pcall(function() p.CollisionGroup = "xSernBoat" end)
+                        end
+                    end)
+                    count = count + 1
+                end
+            else
+                if BoatHack.noclipConns[p] then
+                    pcall(function() p.CollisionGroup = "Default" end)
+                end
+                if BoatHack.noclipConns[p] then
+                    pcall(function() BoatHack.noclipConns[p]:Disconnect() end)
+                    BoatHack.noclipConns[p] = nil
+                end
+            end
+        end
+    end
+    if enable and count > 0 then bdbg("noclip", "watchers added on " .. count .. " parts") end
+end
+
+-- PERSISTENT BOAT HACKS driver (handles A+B+C each frame)
+local boatBoostConn
+local function startBoatBoost()
+    if boatBoostConn then return end
+    hookInputModule()  -- install A once
+    boatBoostConn = RunService.Heartbeat:Connect(function()
+        if X.Killed then return end
+        local b = myBoat()
+        if not b then
+            if F.BoatBoost or F.BoatNoclip then bdbg("tick","no boat found via myBoat()") end
+            return
+        end
+        -- C) noclip watchers
+        if F.BoatNoclip then noclipBoat(b, true) end
+        -- B) stats patching for speed override
+        if F.BoatBoost then hookStatsForBoat() end
+        -- deep debug: log boat state every logInterval
+        local engine = b:FindFirstChild("Engine")
+        if engine then
+            local vel = engine.AssemblyLinearVelocity
+            local speed = math.sqrt(vel.X*vel.X + vel.Z*vel.Z)
+            bdbg("state", string.format("boat @ (%d,%d) speed=%.1f anchored=%s target=%s inputHook=%s",
+                math.floor(engine.Position.X), math.floor(engine.Position.Z),
+                speed, tostring(engine.Anchored),
+                BoatHack.sailTarget and string.format("(%d,%d)", BoatHack.sailTarget.X, BoatHack.sailTarget.Z) or "nil",
+                tostring(BoatHack.inputHooked)))
+        end
+    end)
+    trackConn(boatBoostConn)
+    dbg("boat","boost loop armed", true)
+end
+local function stopBoatBoost()
+    if boatBoostConn then pcall(function() boatBoostConn:Disconnect() end); boatBoostConn = nil end
+    unhookInputModule()
+    -- disconnect noclip watchers
+    for p, conn in pairs(BoatHack.noclipConns) do
+        pcall(function() conn:Disconnect() end)
+        if p and p.Parent then pcall(function() p.CollisionGroup = "Default" end) end
+    end
+    BoatHack.noclipConns = {}
+    dbg("boat","boost loop stopped + hooks removed", true)
+end
+
+-- AUTO SAIL = HEARTBEAT CFrame LOOP + ANCHOR
+-- WHY: TweenService on dynamic parts fails because server Sim overwrites CFrame each tick.
+-- WHY anchored: physics can't push, server BoatSnapshot can't win vs our 60Hz direct writes.
+-- The Blox Fruits anti-cheat tolerates anchored-and-moved boats for short durations.
+-- Player stays seated via native weld tree. Bow +Z faces destination.
+-- v6.2: NO boat tween/CFrame anymore — every sail goes through the WASD macro (user requirement,
+-- and events only spawn on legit driving). Name kept so existing call sites keep working.
+local function tweenBoat(target, _duration)
+    target = clampWorld(target)
+    if getgenv().xSern_WASDMacro then getgenv().xSern_WASDMacro.setTarget(target) end
+    task.wait(1.5)
+    return true
+end
+
+-- Release boat anchor when all sail modes off
+local function releaseBoatAnchor()
+    if not X._boatAnchoredByUs then return end
+    local b = myBoat()
+    if b then
+        local engine = pickBoatPivot(b)
+        if engine and engine.Parent then
+            pcall(function() engine.Anchored = false end)
+            dbg("sea","boat anchor RELEASED",true)
+        end
+    end
+    X._boatAnchoredByUs = nil
+end
+
+-- keep tpMyBoat name for backward compat, but it now uses tween
+local function tpMyBoat(target)
+    return tweenBoat(target, 3)  -- fast tween (3s per leg)
+end
+
+-- preserve current boat Y (sits on water surface) + lift slightly
+
+-- SAFE LAUNCH POINT per sea - clearly in open water, east of starting dock
+local SeaLaunchPoint = {
+    Sea1 = Vector3.new(500, 15, 3500),
+    Sea2 = Vector3.new(500, 15, 1000),
+    Sea3 = Vector3.new(-13500, 15, 3500),  -- east of Tiki, confirmed open water
+}
+
+-- REAL SAIL via WASD input - uses executor's native key injection (Wave: keypress/keyrelease)
+local _keypress   = rawget(getfenv(), "keypress")   or rawget(_G, "keypress")
+local _keyrelease = rawget(getfenv(), "keyrelease") or rawget(_G, "keyrelease")
+local function keyCodeToByte(key)
+    local m = {[Enum.KeyCode.W]=0x57, [Enum.KeyCode.A]=0x41, [Enum.KeyCode.S]=0x53, [Enum.KeyCode.D]=0x44}
+    return m[key] or 0
+end
+local function sendKey(key, down)
+    -- method 1: executor's native (most reliable in Wave/Synapse)
+    if _keypress and _keyrelease then
+        local byte = keyCodeToByte(key)
+        if byte ~= 0 then
+            if down then pcall(_keypress, byte) else pcall(_keyrelease, byte) end
+            return
+        end
+    end
+    -- method 2: VirtualInputManager fallback
+    pcall(function() VIM:SendKeyEvent(down, key, false, game) end)
+end
+
+local wasdHeld = {w=false, a=false, s=false, d=false}
+local function releaseAllKeys()
+    if wasdHeld.w then sendKey(Enum.KeyCode.W, false); wasdHeld.w=false end
+    if wasdHeld.a then sendKey(Enum.KeyCode.A, false); wasdHeld.a=false end
+    if wasdHeld.s then sendKey(Enum.KeyCode.S, false); wasdHeld.s=false end
+    if wasdHeld.d then sendKey(Enum.KeyCode.D, false); wasdHeld.d=false end
+end
+
+-- WELD character HRP to boat seat so physics motion locks them together
+local function weldCharToBoat()
+    local b = myBoat(); if not b then return nil end
+    local seat = b:FindFirstChild("VehicleSeat"); if not seat then return nil end
+    local _, r, h = getChar()
+    if not r or not h then return nil end
+    -- position char on seat first
+    pcall(function() r.CFrame = seat.CFrame * CFrame.new(0, 2, 0) end)
+    task.wait()
+    -- create weld
+    local weld = Instance.new("WeldConstraint")
+    weld.Part0 = seat
+    weld.Part1 = r
+    weld.Parent = r
+    return weld
+end
+local function unweldChar(weld)
+    if weld then pcall(function() weld:Destroy() end) end
+end
+
+-- v6.2: WASD only (was: AssemblyLinearVelocity + PivotTo + weld)
+local function sailTowards(target, maxDuration)
+    if not myBoat() then dbg("sea","sail: no boat", true); return false end
+    target = clampWorld(target)
+    ensureSeated()
+    if getgenv().xSern_WASDMacro then getgenv().xSern_WASDMacro.setTarget(target) end
+    local t0 = tick()
+    while tick() - t0 < (maxDuration or 20) and not X.Killed and myBoat() do
+        if dist(target) < 200 then break end
+        task.wait(0.5)
+    end
+    return true
+end
+
+-- LAUNCH BOAT: TP from land/dock to open-water launch point
+
+-- SIT LOCK + BOAT NOCLIP during AutoSeaEvent
+local sitLockConn
+local function startSitLock()
+    if sitLockConn then return end
+    local lastReseatAttempt = 0
+    local BODY_MOVER_CLASSES = {
+        BodyVelocity=true, BodyPosition=true, BodyGyro=true, BodyAngularVelocity=true,
+        BodyForce=true, BodyThrust=true, LinearVelocity=true, AngularVelocity=true,
+        AlignPosition=true, AlignOrientation=true, VectorForce=true, LineForce=true, Torque=true,
+    }
+    sitLockConn = RunService.Heartbeat:Connect(function()
+        if X.Killed or not (F.AutoSeaEvent or F.AutoLeviathanOnly or F.AutoFrozenDim or F.AutoRetrieveHeart or F.AutoKitsuneIsland or F.AutoPrehistoricIsland) then return end
+        if X._sitLockPaused then return end
+        local b = myBoat(); if not b then return end
+        local seat, isReal = findRealSeat(b)
+        if not seat then return end
+        local _, r, h = getChar()
+        if not h or not r or not r.Parent then return end
+        -- strip BodyMovers from HRP (fly module leftovers etc) — prevents Stand("BodyMover")
+        for _, d in r:GetChildren() do
+            if BODY_MOVER_CLASSES[d.ClassName] then
+                pcall(function() d:Destroy() end)
+            end
+        end
+        -- clear game's standPending flag so Sit=true isn't auto-reversed
+        if getgenv().xSern_LocalSeatConfig then
+            getgenv().xSern_LocalSeatConfig.standPending = false
+            getgenv().xSern_LocalSeatConfig.pending = nil
+        end
+        -- NO BOAT NOCLIP here. Boat needs normal collision so char stands on deck.
+        -- The separate Boat Noclip toggle (F.BoatNoclip) handles rock-passthrough separately.
+        -- NO TELEPORT. If player is kicked, leave them standing. The Input hook keeps
+        -- driving the boat as long as Driving.produce is active (already running once begun).
+        -- Only force Humanoid.Sit back to true if character is STILL ON BOAT and seat occupied:
+        if isReal and seat.Occupant == h and not h.Sit then
+            pcall(function() h.Sit = true end)
+        end
+        -- If char is standing on deck (not in seat), far from seat — one-time teleport back
+        if r.Position.Y < seat.Position.Y - 8 and (Vector3.new(r.Position.X,0,r.Position.Z) - Vector3.new(seat.Position.X,0,seat.Position.Z)).Magnitude < 60 then
+            -- fell through the deck: put back on seat (one write, then ServerSeat flow)
+            pcall(function() r.CFrame = seat.CFrame + Vector3.new(0, 4, 0); r.AssemblyLinearVelocity = Vector3.zero end)
+            if tick() - lastReseatAttempt > 2.0 then lastReseatAttempt = tick(); task.spawn(ensureSeated) end
+            return
+        end
+        if isReal and seat.Occupant ~= h and (r.Position - seat.Position).Magnitude < 50 then
+            if tick() - lastReseatAttempt > 2.0 then
+                lastReseatAttempt = tick()
+                pcall(function() seat:Sit(h) end)
+            end
+        end
+    end)
+    trackConn(sitLockConn)
+end
+local function stopSitLock()
+    if sitLockConn then pcall(function() sitLockConn:Disconnect() end); sitLockConn = nil end
+    -- also cleanup weld
+    local _, r = getChar()
+    if r then
+        local w = r:FindFirstChild("BoatSeatWeld")
+        if w then pcall(function() w:Destroy() end) end
+    end
+end
+
+-- GOD MODE: immortal char + immortal boat
+local godConn
+local function startGodMode()
+    if godConn then return end
+    godConn = RunService.Heartbeat:Connect(function()
+        if not (F.AutoSeaEvent or F.AutoLeviathanOnly or F.AutoFrozenDim or F.AutoRetrieveHeart) then return end
+        if X.Killed then return end
+        local _, r, h = getChar()
+        if h and r and r.Parent then
+            pcall(function()
+                h.MaxHealth = math.max(h.MaxHealth, 15000)
+                h.Health = h.MaxHealth
+                h.BreakJointsOnDeath = false
+                h.RequiresNeck = false
+            end)
+            pcall(function() h:SetStateEnabled(Enum.HumanoidStateType.FallingDown, false) end)
+            pcall(function() h:SetStateEnabled(Enum.HumanoidStateType.Dead, false) end)
+        end
+        -- BOAT immortality: restore HP + prevent destruction
+        local b = myBoat()
+        if b then
+            for _, v in b:GetDescendants() do
+                if v:IsA("NumberValue") or v:IsA("IntValue") then
+                    local nm = v.Name:lower()
+                    if nm == "health" or nm == "hp" or nm == "shiphealth" or nm == "hull" then
+                        local maxv = v:GetAttribute("Max") or v.Parent:FindFirstChild("MaxHealth")
+                        maxv = maxv and (typeof(maxv) == "Instance" and maxv.Value or maxv) or 2500
+                        if v.Value < maxv then pcall(function() v.Value = maxv end) end
+                    end
+                end
+                if v:IsA("Humanoid") then
+                    pcall(function()
+                        v.MaxHealth = math.max(v.MaxHealth, 2500)
+                        v.Health = v.MaxHealth
+                    end)
+                end
+            end
+        end
+    end)
+    trackConn(godConn)
+end
+local function stopGodMode()
+    if godConn then pcall(function() godConn:Disconnect() end); godConn = nil end
+end
+
+-- RESPAWN handler: when char dies, TP back to boat INSTEAD of re-buying
+trackConn(LP.CharacterAdded:Connect(function(c)
+    if not F.AutoSeaEvent then return end
+    dbg("sea","char respawned during AutoSeaEvent", true)
+    local hrp = c:WaitForChild("HumanoidRootPart", 5)
+    if not hrp then return end
+    task.wait(1)
+    -- try to TP back to existing boat first
+    local b = myBoat()
+    if b then
+        local seat = b:FindFirstChild("VehicleSeat")
+        if seat then
+            dbg("sea","TP character back to existing boat", true)
+            pcall(function() hrp.CFrame = seat.CFrame + Vector3.new(0, 4, 0) end)
+            task.wait(0.3)
+            ensureSeated()
+            return
+        end
+    end
+    -- no boat → buy new
+    dbg("sea","no boat, triggering re-buy", true)
+    X._lastBoat = nil
+end))
+
+local function autoSeaEvent()
+    do  -- PROBE: everything sea-related near the boat (names are what we still need to verify)
+        local b0 = myBoat(); local e0 = b0 and pickBoatPivot(b0)
+        local near = {}
+        for _, v in safeEnemies() do
+            local r0 = v:FindFirstChild("HumanoidRootPart")
+            if r0 and e0 and (r0.Position - e0.Position).Magnitude < 3000 then table.insert(near, v.Name) end
+            if #near >= 15 then break end
+        end
+        local sbn = {}; for _, v in safeChildren(workspace:FindFirstChild("SeaBeasts")) do table.insert(sbn, v.Name .. "(hp " .. tostring(sbHealth(v)) .. ")") end
+        local sen = {}; for _, v in safeChildren(workspace:FindFirstChild("SeaEvents")) do table.insert(sen, v.Name) end
+        local hp, mx = boatHealth()
+        X.probe("seaprobe", "boat=%s hp=%s/%s danger=L%d(raw %s) | enemies<3000: %s | SeaBeasts: %s | SeaEvents: %s",
+            b0 and b0.Name or "none", tostring(hp), tostring(mx), getDangerLevel(), tostring(getDangerRaw()),
+            table.concat(near, ","), table.concat(sbn, ","), table.concat(sen, ","))
+    end
+    dbg("sea", "autoSeaEvent tick: level=" .. (F.SeaLevel or 3) .. " boat=" .. tostring(myBoat() ~= nil), true)
+    -- STAGE 0: BOAT HP MONITOR - reset if critical (strict: require real HP values)
+    if F.BoatHPReset then
+        local hp, mx = boatHealth()
+        if hp and mx and mx > 100 and hp >= 0 then  -- strict guard: no false triggers
+            local pct = (hp / mx) * 100
+            local th = F.BoatHPThreshold or 25
+            if pct <= th and pct > 0 then  -- 0% likely means detection failed, skip
+                dbg("sea","BOAT HP " .. math.floor(pct) .. "% <= " .. th .. "% RESET", true)
+                getgenv().xSern_WASDMacro.clearTarget()
+                destroyMyBoat()
+                tryBuyBoatByName(F.BoatType or "Guardian")  -- server replaces the existing boat
+                X._lastBoat = tick()
+                U.sendHook("Boat reset", "boat HP " .. math.floor(pct) .. "% -> rebought", 15158332)
+                task.wait(1)
+                return
+            end
+        end
+    end
+    -- STAGE 0.5: per-category high-level priority (Leviathan, Prehistoric, etc.)
+    local hlTarget, hlCat = findHighLevelTarget()
+    if hlTarget then
+        dbg("sea","HIGH LEVEL [" .. hlCat .. "]: " .. hlTarget.Name, true)
+        if hlTarget.Parent and hlTarget.Parent.Name == "SeaBeasts" then
+            tpToSeaBeast(hlTarget); task.wait(0.5); seaBeastM1(hlTarget)
+        elseif hlTarget:FindFirstChild("HumanoidRootPart") then
+            tween(hlTarget.HumanoidRootPart.Position + Vector3.new(0, 30, 10), S.TweenSpeed or 170)
+            if dist(hlTarget.HumanoidRootPart) <= 100 then equipByTooltip(F.RaidWeapon or "Melee"); attackNearby(250, "native") end
+        end
+        return
+    end
+    -- STAGE 1: hunt active target
+    local checks = {
+        {F.SeaEvt_Beast1, function() return findSeaBeastByTier(1) end},
+        {F.SeaEvt_Beast2, function() return findSeaBeastByTier(2) end},
+        {F.SeaEvt_Beast3, function() return findSeaBeastByTier(3) end},
+        {F.SeaEvt_Terror,  function() return findEnemyContains("Terror") end},
+        {F.SeaEvt_Shark,   function()
+            for _, v in safeEnemies() do
+                local n = v.Name:lower()
+                if n:find("shark") and not n:find("terror") and v:FindFirstChild("Humanoid") and v.Humanoid.Health > 0 and dist(v:FindFirstChild("HumanoidRootPart")) < 2500 then return v end
+            end end},
+        {F.SeaEvt_Piranha, function() return findEnemyContains("Piranha") end},
+        {F.SeaEvt_Ghost,   function()  -- ShipRaid: crew of haunted/raid ships are Enemies near us
+            for _, v in safeEnemies() do
+                local n = v.Name:lower()
+                if (n:find("ship") or n:find("ghost") or n:find("haunt") or n:find("raider") or n:find("deckhand")) and v:FindFirstChild("Humanoid")
+                   and v.Humanoid.Health > 0 and dist(v:FindFirstChild("HumanoidRootPart")) < 2500 then return v end
+            end
+            return findGhostShip() end},
+    }
+    for _, c in checks do
+        if c[1] then
+            local target = c[2]()
+            if target then
+                dbg("sea","hunting " .. target.Name, true)
+                -- is this a sea beast? (in SeaBeasts folder)
+                if target.Parent and target.Parent.Name == "SeaBeasts" then
+                    dbg("sea","M1 attack on sea beast", true)
+                    tpToSeaBeast(target)
+                    task.wait(0.5)
+                    seaBeastM1(target)
+                elseif target:FindFirstChild("HumanoidRootPart") then
+                    tween(target.HumanoidRootPart.Position + Vector3.new(0, S.SeaHoverHeight or 14, 6), S.TweenSpeed or 170)
+                    if dist(target.HumanoidRootPart) <= 60 then if (F.SeaWeapon or "All") ~= "All" then equipByTooltip(F.SeaWeapon) end; attackNearby(200, "native") end
+                else
+                    tpToSeaBeast(target)
+                end
+                return
+            end
+        end
+    end
+    -- STAGE 2: high level event
+    if F.SeaEvt_HighLevel then
+        local hasHigh, name = hasHighLevelEventActive()
+        if hasHigh then
+            dbg("sea","HIGH LEVEL: " .. name, true)
+            local t = findEnemyContains(name)
+            if t and t:FindFirstChild("HumanoidRootPart") then
+                tween(t.HumanoidRootPart.Position + Vector3.new(0, 30, 10), S.TweenSpeed or 170)
+                if dist(t.HumanoidRootPart) <= 100 then equipByTooltip(); attackNearby(250, "native") end
+            end
+            return
+        end
+    end
+    -- STAGE 3: ensure boat
+    if not myBoat() then
+        local since = tick() - (X._lastBoat or 0)
+        -- always buy on first run (X._lastBoat=nil), then throttle
+        if X._lastBoat == nil or since > (F.BoatSitDelay or 15) then
+            X._lastBoat = tick()
+            dbg("sea","buying " .. (F.BoatType or "Brigade") .. " (auto)", true)
+            buyBoat(F.BoatType or "Brigade")
+        else
+            dbg("sea","waiting " .. math.floor((F.BoatSitDelay or 15) - since) .. "s before retry buy", true)
+        end
+        return
+    end
+    -- ensure we're seated BEFORE patrolling
+    ensureSeated()
+    -- STAGE 4: USE USER-VERIFIED COORDS as waypoints — progress L1→L2→...→Ltarget, then circle
+    local level = F.SeaLevel or 3
+    local target
+    local b = myBoat()
+    local engine = b and pickBoatPivot(b)
+    local boatPos = engine and Vector3.new(engine.Position.X, 0, engine.Position.Z) or Vector3.zero
+    local targetCenter = SeaLevelCenters[level]
+    target = clampWorld(targetCenter)  -- fallback only when the danger field is unavailable
+    if engine then
+        local dp, cur, want = dangerSailTarget(level, engine.Position, "sea")
+        if dp then
+            target = dp
+            dbg("sea", ("DANGER sail: attr L%s want L%d -> %d,%d | field %.0f goal %s"):format(tostring(cur), want, math.floor(dp.X), math.floor(dp.Z),
+                select(2, dangerLevelAt(engine.Position)) or -1, X._dGoal and string.format("%.0f", X._dGoal) or "-"), true)
+            X._ringIdx = 0
+        else
+            dbg("sea", "danger field not ready — fallback to fixed L" .. level .. " centre", true)
+        end
+    end
+    -- PURE WASD MACRO
+    if getgenv().xSern_WASDMacro then
+        getgenv().xSern_WASDMacro.setTarget(target)
+    end
+    task.wait(1.5)
+end
+
+--==[ CHRISTMAS 2026 - correctly using recon-discovered remotes ]==--
+-- Krampus = this year's event boss (NOT Dapper Jack - that was wrong)
+-- entities: ChristmasGiftBoxes, ChristmasGiftSacks, PresentPad, ChristmasChimneyRooms
+-- remotes: ChristmasEvent, ChristmasSleigh, ChristmasKrampusExpress, ChristmasKrampusGate,
+--          ChristmasSanta (F), ChristmasTreeElf (F), SnowmanStackRemote (E), RoomManager (E)
+
+function U.findKrampus() return findEnemyContains("Krampus") end
+function U.findSanta()   return findEnemyContains("Santa") or findEnemyContains("Claus") end
+function U.findSnowmanMob() return findEnemyContains("Snowman") or findEnemyContains("Snow Demon") end
+function U.findFrostboss() return findEnemyContains("Frost") end
+
+function U.findGiftBox()
+    local f = workspace:FindFirstChild("ChristmasGiftBoxes")
+    if not f then return end
+    for _, v in safeChildren(f) do
+        if v:IsA("Model") and v:FindFirstChildWhichIsA("BasePart", true) then
+            return v
+        end
+    end
+end
+function U.findGiftSack()
+    local f = workspace:FindFirstChild("ChristmasGiftSacks")
+    if not f then return end
+    for _, v in safeChildren(f) do
+        if v:IsA("Model") then return v end
+    end
+end
+function U.findPresentPad()
+    return workspace:FindFirstChild("PresentPad")
+end
+function U.findChimneyRoom()
+    local cr = workspace:FindFirstChild("Map") and workspace.Map:FindFirstChild("ChristmasChimneyRooms")
+    if not cr then return end
+    for _, room in safeChildren(cr) do if room:IsA("Model") then return room end end
+end
+
+-- CONFIRMED FROM RECON: gift parts have canTouch=false by default
+-- Game sets canTouch=true when player is within pickup range; then ChristmasEvent fires server
+function U.collectGift(g)
+    if not g then return false end
+    local pos = g:IsA("Model") and g:GetPivot().Position or g.Position
+    -- hover right ON the gift, not above - canTouch flips on proximity
+    tweenWait(pos + Vector3.new(0, 2, 0), S.TweenSpeed or 170)
+    task.wait(0.25)
+    local _, r = getChar()
+    -- FORCE canTouch on all parts, then touch, then fire remote
+    for _, p in g:GetDescendants() do
+        if p:IsA("BasePart") then
+            pcall(function() p.CanTouch = true end)
+            if r then
+                pcall(firetouchinterest, r, p, 0)
+                task.wait()
+                pcall(firetouchinterest, r, p, 1)
+            end
+        end
+    end
+    -- fire ChristmasEvent with gift name + model (game-observed signature)
+    if XmasEvent then
+        pcall(function() X.FS(XmasEvent, "CollectGift", g.Name, g) end)
+        pcall(function() X.FS(XmasEvent, "Collect", g) end)
+        pcall(function() X.FS(XmasEvent, g.Name) end)
+        pcall(function() X.FS(XmasEvent, g) end)
+    end
+    -- prompts
+    for _, p in g:GetDescendants() do
+        if p:IsA("ProximityPrompt") then pcall(fireproximityprompt, p) end
+        if p:IsA("ClickDetector") then pcall(fireclickdetector, p) end
+    end
+    task.wait(0.15)
+    return true
+end
+
+-- find ALL gift boxes/sacks sorted by distance (batch collection)
+function U.allGifts()
+    local list = {}
+    for _, folder in {workspace:FindFirstChild("ChristmasGiftBoxes"), workspace:FindFirstChild("ChristmasGiftSacks")} do
+        if folder then
+            for _, g in safeChildren(folder) do
+                if g:IsA("Model") and g:FindFirstChildWhichIsA("BasePart", true) then
+                    table.insert(list, g)
+                end
+            end
+        end
+    end
+    local _, r = getChar()
+    if r then
+        local p = r.Position
+        table.sort(list, function(a, b)
+            local pa = a:GetPivot().Position
+            local pb = b:GetPivot().Position
+            return (pa - p).Magnitude < (pb - p).Magnitude
+        end)
+    end
+    return list
+end
+
+--==[ LEVIATHAN HUNT — VERIFIED FROM DialoguesList.lua ]==--
+-- Spy flow:   CommF_:InvokeServer("InfoLeviathan", "1") returns -1 or 1-5 (clue stage)
+--             CommF_:InvokeServer("InfoLeviathan", "2") bribes 1500 frag, advances stage
+--             stage 5 = full clue (The Leviathan is out there!)
+-- Watcher:    CommF_:InvokeServer("OpenLeviathanGate") -> true = summoned
+--             return (nil, -3) = other crew busy, else = need more allies
+-- Talk NPC:   RS.Remotes.OnTalkToNPC:FireServer(<npc model>)
+
+local OnTalkToNPC = RS.Remotes:FindFirstChild("OnTalkToNPC")
+
+local function findSpy()
+    local npcs = workspace:FindFirstChild("NPCs")
+    if not npcs then return nil end
+    for _, v in npcs:GetChildren() do
+        if v.Name == "Spy" then return v end
+    end
+    return nil
+end
+local function findFrozenWatcher()
+    local npcs = workspace:FindFirstChild("NPCs")
+    if not npcs then return nil end
+    for _, v in npcs:GetChildren() do
+        if v.Name == "Frozen Watcher" or v.Name:find("Watcher") then return v end
+    end
+    return nil
+end
+local function getLeviClueStage()
+    local ok, r = pcall(function() return X.CF("InfoLeviathan", "1") end)
+    if ok and type(r) == "number" then return r end
+    return -1
+end
+local function bribeSpy()
+    -- fire OnTalkToNPC first (opens dialog server-side)
+    local spy = findSpy()
+    if spy and OnTalkToNPC then
+        pcall(function() X.FS(OnTalkToNPC, spy) end)
+    end
+    task.wait(0.2)
+    -- now call InfoLeviathan "2" which bribes 1500 frag, advances clue
+    local ok, r = pcall(function() return X.CF("InfoLeviathan", "2") end)
+    if ok then
+        if r == 0 then dbg("levi","bribe: NOT enough fragments (need 1500)", true); return 0 end
+        dbg("levi","bribe OK, new stage: " .. tostring(r), true)
+        return r
+    end
+    return -1
+end
+local function openLeviathanGate()
+    -- talk to Frozen Watcher first
+    local watcher = findFrozenWatcher()
+    if watcher and OnTalkToNPC then
+        pcall(function() X.FS(OnTalkToNPC, watcher) end)
+    end
+    task.wait(0.2)
+    local ok, r, r2 = pcall(function() return X.CF("OpenLeviathanGate") end)
+    if ok then
+        if r == true then
+            dbg("levi","GATE OPENED - Leviathan summoning", true)
+            return true
+        end
+        if r2 == -3 then dbg("levi","another crew already fighting Leviathan", true); return false end
+        dbg("levi","need more allies (5+ players in sea exploration group)", true)
+    end
+    return false
+end
+
+-- VERIFIED: head is named exactly "Leviathan", segments have SegmentId attribute
+-- Priority order: segments 1-4 first (break them), THEN head (main body)
+
+-- VERIFIED harpoon fire: CommF_:InvokeServer("FireHarpoon", pitch, yaw, seat, serverTime)
+-- pitch -0.174..0.785 rad, yaw -1.134..1.134 rad, seat = harpoon seat model
+local function findHarpoonSeat()
+    local b = myBoat(); if not b then return nil end
+    for _, v in b:GetDescendants() do
+        if v:IsA("Model") and (v.Name:find("Harpoon") or v.Name == "WhalerHarpoon" or v.Name == "LeviathanBallista") then
+            if v:FindFirstChild("Seat") then return v end
+        end
+    end
+    return nil
+end
+local function fireHarpoonAt(targetPos)
+    local seat = findHarpoonSeat()
+    if not seat then dbg("levi","no harpoon seat on boat", true); return false end
+    local _, r, h = getChar()
+    if not h or not h.Sit then dbg("levi","must be sitting in harpoon seat", true); return false end
+    -- compute aim from seat.Position to targetPos
+    local sp = (seat.Seat and seat.Seat.Position) or seat:GetPivot().Position
+    local dir = (targetPos - sp)
+    -- yaw (horizontal), pitch (vertical)
+    local yaw = math.atan2(dir.X, -dir.Z)  -- clamped later server-side
+    yaw = math.clamp(yaw, -1.134, 1.134)
+    local horiz = math.sqrt(dir.X*dir.X + dir.Z*dir.Z)
+    local pitch = math.atan2(dir.Y, horiz)
+    pitch = math.clamp(pitch, -0.174, 0.785)
+    local t = workspace:GetServerTimeNow()
+    local ok, r = pcall(function() return X.CF("FireHarpoon", pitch, yaw, seat, t) end)
+    if ok then
+        dbg("levi","HARPOON fired pitch=" .. string.format("%.2f", pitch) .. " yaw=" .. string.format("%.2f", yaw), true)
+        return true
+    end
+    return false
+end
+
+-- VERIFIED attack flow: hit segments 1-4, then main body (Leviathan head)
+-- Each segment is a separate Model in workspace.Enemies with Humanoid
+local function attackAllLeviathanParts()
+    local parts = findAllLeviathanParts()
+    if #parts == 0 then return false end
+    -- sort: non-head first by distance
+    local segments, head = {}, nil
+    for _, p in parts do
+        if p.isHead then head = p else table.insert(segments, p) end
+    end
+    table.sort(segments, function(a, b) return dist(a.hrp) < dist(b.hrp) end)
+    -- target: nearest segment, else head
+    local target = segments[1] or head
+    if not target then return false end
+    if not X._leviHooked then X._leviHooked = true; U.sendHook("Leviathan", "engaging " .. target.model.Name, 10181046) end
+    dbg("levi","engaging " .. target.model.Name .. " (HP " .. math.floor(target.hum.Health) .. ")", true)
+    tween(target.hrp.Position + Vector3.new(0, 25, 10), S.TweenSpeed or 170)
+    if dist(target.hrp) <= 100 then
+        equipByTooltip(F.RaidWeapon or "Melee")
+        attackNearby(300, "native")
+        -- also try harpoon if we have one
+        if F.Levi_UseHarpoon and findHarpoonSeat() then
+            pcall(fireHarpoonAt, target.hrp.Position)
+        end
+    end
+    return true
+end
+
+local function autoLeviathan()
+    X.probe("levi", "fog=%s gravity=%.2f inWS=%s parts=%d watcher=%s spy=%s clue=%s danger=L%d harpoonSeat=%s",
+        tostring(hasLeviathanFog()), workspace.Gravity, tostring(hasLeviathanInWorkspace()), #findAllLeviathanParts(),
+        tostring(findFrozenWatcher() ~= nil), tostring(findSpy() ~= nil), tostring(X._leviClueStage), getDangerLevel(), tostring(findHarpoonSeat() ~= nil))
+    for _, part in findAllLeviathanParts() do X.dumpObj("levi", part.model, 20) break end
+    -- STAGE 0: spy bribe if enabled & stage < 5 (clue = 5 means "Leviathan is out there")
+    if F.Levi_BribeSpy then
+        local stage = X._leviClueStage or getLeviClueStage()
+        X._leviClueStage = stage
+        if stage < 5 and stage >= 0 then
+            local spy = findSpy()
+            if spy then
+                local hrp = spy:FindFirstChild("HumanoidRootPart")
+                if hrp then
+                    tween(hrp.Position + Vector3.new(0, 3, 3), S.TweenSpeed or 170)
+                    task.wait(0.5)
+                    local new = bribeSpy()
+                    if type(new) == "number" and new > 0 then X._leviClueStage = new end
+                    task.wait(1)
+                end
+            else
+                dbg("levi","traveling to Spy @ Tiki temple roof", true)
+                tweenWait(SpyPosTiki, S.TweenSpeed or 170)
+            end
+            return
+        end
+    end
+    -- STAGE 1: need boat (Beast Hunter for Heart)
+    if not myBoat() then
+        if X._lastBoat == nil or (tick() - (X._lastBoat or 0)) > 15 then
+            X._lastBoat = tick()
+            buyBoat(F.BoatType or "Beast Hunter")
+        end
+        return
+    end
+    ensureSeated()
+    -- STAGE 2: Leviathan ACTIVE? attack whichever segment is nearest
+    if isLeviathanActive() and hasLeviathanInWorkspace() then
+        releaseAllKeys()
+        if attackAllLeviathanParts() then return end
+    end
+    -- STAGE 3: Fog present but no parts visible yet? sail TO spawn center
+    if isLeviathanActive() and not hasLeviathanInWorkspace() then
+        dbg("levi","FOG detected, sailing to spawn center", true)
+        tweenBoat(LeviathanSpawnCenter)
+        return
+    end
+    -- STAGE 4: Frozen Watcher visible? try OpenLeviathanGate
+    local watcher = findFrozenWatcher()
+    if watcher and watcher:FindFirstChild("HumanoidRootPart") then
+        local wd = dist(watcher.HumanoidRootPart)
+        if wd > 50 then
+            tweenBoat(watcher.HumanoidRootPart.Position + Vector3.new(0, 10, 10))
+            return
+        end
+        openLeviathanGate()
+        task.wait(2)
+        return
+    end
+    -- STAGE 5: WASD-DRIVE escalating through verified Sea Level centers toward D7
+    -- events only spawn on legit driving — no tween, just Input hook sailTarget
+    local b0 = myBoat(); local e0 = b0 and pickBoatPivot(b0)
+    local target
+    if e0 then target = dangerSailTarget(6, e0.Position, "levi") end
+    if target then
+        dbg("levi", "DANGER sail to L7(????) -> " .. math.floor(target.X) .. "," .. math.floor(target.Z), true)
+    else
+        local patrols = {SeaLevelCenters[4], SeaLevelCenters[5], SeaLevelCenters[6]}
+        X._leviPatrolIdx = ((X._leviPatrolIdx or 0) % #patrols) + 1
+        target = clampWorld(patrols[X._leviPatrolIdx])
+        if not edgeSafe(target) then target = SeaLevelCenters[5] end
+        dbg("levi", "danger field unavailable, fixed patrol " .. X._leviPatrolIdx, true)
+    end
+    if getgenv().xSern_WASDMacro then getgenv().xSern_WASDMacro.setTarget(target) end
+    task.wait(1.5)
+end
+
+
+--==[ FROZEN DIMENSION FINDER - VERIFIED ]==--
+-- Frozen Watcher NPC = workspace.NPCs["Frozen Watcher"] (only exists when dim is spawned)
+-- The dimension model may also exist in workspace or SeaEvents
+local function autoFrozenDim()
+    local w0 = findFrozenWatcher()
+    X.probe("frozen", "watcher=%s danger=L%d fog=%s", w0 and w0:GetFullName() or "none", getDangerLevel(), tostring(hasLeviathanFog()))
+    if w0 then X.dumpObj("frozen", w0, 20) end
+    if not myBoat() then
+        if X._lastBoat == nil or (tick() - (X._lastBoat or 0)) > 15 then
+            X._lastBoat = tick()
+            buyBoat(F.BoatType or "Beast Hunter")
+        end
+        return
+    end
+    ensureSeated()
+    -- primary: find Frozen Watcher NPC
+    local watcher = findFrozenWatcher()
+    if watcher and watcher:FindFirstChild("HumanoidRootPart") then
+        local wd = dist(watcher.HumanoidRootPart)
+        if wd > 50 then
+            dbg("frozen","approaching Watcher @ " .. math.floor(watcher.HumanoidRootPart.Position.X) .. "," .. math.floor(watcher.HumanoidRootPart.Position.Z), true)
+            tweenBoat(watcher.HumanoidRootPart.Position + Vector3.new(0, 10, 10))
+            return
+        end
+        -- at Watcher: try to open the gate (summons Leviathan)
+        releaseAllKeys()
+        local ok = openLeviathanGate()
+        notify("Frozen Dim", ok and "gate opened!" or "need more allies", 5)
+        if ok then F.AutoFrozenDim = false end  -- one-shot
+        task.wait(2)
+        return
+    end
+    -- WASD-DRIVE: patrol escalating Sea Levels to raise DangerLevel to 7
+    local b0 = myBoat(); local e0 = b0 and pickBoatPivot(b0)
+    local target
+    if e0 then target = dangerSailTarget(6, e0.Position, "frozen") end
+    if target then
+        dbg("frozen", "DANGER sail to L7(????) -> " .. math.floor(target.X) .. "," .. math.floor(target.Z), true)
+    else
+        local patrols = {SeaLevelCenters[4], SeaLevelCenters[5], SeaLevelCenters[6]}
+        X._frozenPatrolIdx = ((X._frozenPatrolIdx or 0) % #patrols) + 1
+        target = clampWorld(patrols[X._frozenPatrolIdx])
+        if not edgeSafe(target) then target = SeaLevelCenters[5] end
+        dbg("frozen", "danger field unavailable, fixed patrol " .. X._frozenPatrolIdx, true)
+    end
+    if getgenv().xSern_WASDMacro then getgenv().xSern_WASDMacro.setTarget(target) end
+    task.wait(1.5)
+end
+
+--==[ LEVIATHAN HEART RETRIEVAL ]==--
+-- Find heart entity, harpoon it, sail back to Tiki
+local function findLeviathanHeart()
+    for _, v in workspace:GetChildren() do
+        if (v:IsA("Model") or v:IsA("BasePart")) and (v.Name:find("Leviathan Heart") or v.Name:find("LeviathanHeart") or v.Name == "Heart") then
+            return v
+        end
+    end
+    local se = workspace:FindFirstChild("SeaEvents")
+    if se then
+        for _, v in se:GetChildren() do
+            if v.Name:find("Heart") then return v end
+        end
+    end
+    return nil
+end
+-- VERIFIED from Controllers/BoatController/Cannons/Harpoon.lua:
+-- CommF_:InvokeServer("FireHarpoon", pitch, yaw, seat, workspace:GetServerTimeNow())
+local function fireHarpoon(target)
+    local pos
+    if typeof(target) == "Instance" then
+        pos = target:IsA("Model") and target:GetPivot().Position or target.Position
+    elseif typeof(target) == "Vector3" then
+        pos = target
+    elseif typeof(target) == "CFrame" then
+        pos = target.Position
+    else
+        return false
+    end
+    return fireHarpoonAt(pos)
+end
+local function autoRetrieveHeart()
+    do
+        local cands = {}
+        for _, v in workspace:GetChildren() do if v.Name:lower():find("heart") then table.insert(cands, v.Name .. ":" .. v.ClassName) end end
+        for _, v in safeChildren(workspace:FindFirstChild("SeaEvents")) do table.insert(cands, "SeaEvents/" .. v.Name) end
+        X.probe("heart", "heart candidates: %s | harpooned=%s", table.concat(cands, ", "), tostring(X._heartHarpooned))
+    end
+    if not myBoat() then
+        if X._lastBoat == nil or (tick() - (X._lastBoat or 0)) > (F.BoatSitDelay or 15) then
+            X._lastBoat = tick()
+            buyBoat(F.BoatType or "Guardian")
+        end
+        return
+    end
+    ensureSeated()
+    local heart = findLeviathanHeart()
+    if not heart then
+        -- no heart yet - need Leviathan killed first; patrol
+        local b0 = myBoat(); local e0 = b0 and pickBoatPivot(b0)
+        local t = e0 and dangerSailTarget(6, e0.Position, "heart")
+        dbg("heart","no heart - patrolling Leviathan zone (danger L7)", true)
+        if t and getgenv().xSern_WASDMacro then getgenv().xSern_WASDMacro.setTarget(t) end
+        task.wait(1.5)
+        return
+    end
+    -- heart found! harpoon it and sail back to Tiki
+    local hpos = heart:IsA("Model") and heart:GetPivot().Position or heart.Position
+    dbg("heart","HEART found @ " .. math.floor(hpos.X) .. "," .. math.floor(hpos.Z), true)
+    if not X._heartHarpooned then
+        releaseAllKeys()
+        -- sail close to heart
+        if dist(hpos) > 300 then
+            sailTowards(hpos, 10)
+            return
+        end
+        -- fire harpoon
+        fireHarpoon(heart)
+        notify("Heart", "harpoon fired", 4)
+        X._heartHarpooned = true
+        task.wait(1)
+    end
+    -- sail back to Tiki
+    local tiki = SeaLaunchPoint.Sea3 and Vector3.new(SeaLaunchPoint.Sea3.X, 15, SeaLaunchPoint.Sea3.Z) or Vector3.new(-13500, 15, 3500)
+    dbg("heart","sailing heart back to Tiki", true)
+    sailTowards(tiki, 30)
+    if dist(tiki) < 200 then
+        notify("Heart", "DELIVERED to Tiki", 6)
+        F.AutoRetrieveHeart = false
+        X._heartHarpooned = false
+    end
+end
+
+local function autoChristmas()
+    do
+        local gb = workspace:FindFirstChild("ChristmasGiftBoxes"); local gs = workspace:FindFirstChild("ChristmasGiftSacks")
+        X.probe("xmas", "giftBoxes=%d giftSacks=%d presentPad=%s chimney=%s krampus=%s santaQuest=%s remotes: Event=%s Sleigh=%s Express=%s Gate=%s Santa=%s Elf=%s Snow=%s Room=%s",
+            gb and #gb:GetChildren() or -1, gs and #gs:GetChildren() or -1, tostring(workspace:FindFirstChild("PresentPad") ~= nil),
+            tostring(U.findChimneyRoom() ~= nil), tostring(U.findKrampus() ~= nil), tostring(X._xmasQuest),
+            tostring(XmasEvent ~= nil), tostring(XmasSleigh ~= nil), tostring(XmasKrampusExpress ~= nil), tostring(XmasKrampusGate ~= nil),
+            tostring(XmasSanta ~= nil), tostring(XmasTreeElf ~= nil), tostring(SnowmanStack ~= nil), tostring(RoomManager ~= nil))
+        local g = U.findGiftBox(); if g then X.dumpObj("xmas", g, 15) end
+        local pp = workspace:FindFirstChild("PresentPad"); if pp then X.dumpObj("xmas", pp, 15) end
+    end
+    if F.Xmas_SecretSanta and getgenv().xSern_xmasSanta and getgenv().xSern_xmasSanta() then return end
+    -- 1) Krampus (boss priority) - usually spawns at Tiki
+    if F.Xmas_Boss then
+        local k = U.findKrampus() or U.findSanta() or U.findFrostboss()
+        if k and k:FindFirstChild("HumanoidRootPart") then
+            dbg("xmas","boss: " .. k.Name, true)
+            tween(k.HumanoidRootPart.Position + Vector3.new(0, 20, 8), S.TweenSpeed or 170)
+            if dist(k.HumanoidRootPart) <= 80 then equipByTooltip(F.RaidWeapon or "Melee"); attackNearby(200) end
+            return
+        end
+    end
+    -- 2) Snowman stack mini-event
+    if F.Xmas_Snowman then
+        local sm = U.findSnowmanMob()
+        if sm and sm:FindFirstChild("HumanoidRootPart") then
+            dbg("xmas","snowman: " .. sm.Name, true)
+            tween(sm.HumanoidRootPart.Position + Vector3.new(0, 15, 6), S.TweenSpeed or 170)
+            if dist(sm.HumanoidRootPart) <= 60 then
+                equipByTooltip(); attackNearby()
+                if SnowmanStack then pcall(function() X.FS(SnowmanStack, "Stack") end) end
+            end
+            return
+        end
+    end
+    -- 3) Gift boxes + sacks - BATCH mode: get closest, then next closest, etc
+    if F.Xmas_Gifts or F.Xmas_Sacks then
+        local gifts = U.allGifts()
+        -- filter by toggle
+        local filtered = {}
+        for _, g in gifts do
+            local isBox = g.Parent and g.Parent.Name == "ChristmasGiftBoxes"
+            local isSack = g.Parent and g.Parent.Name == "ChristmasGiftSacks"
+            if (isBox and F.Xmas_Gifts) or (isSack and F.Xmas_Sacks) then
+                table.insert(filtered, g)
+            end
+        end
+        if #filtered > 0 then
+            -- collect top 3 closest in one pass (chain tween)
+            local maxC = math.min(3, #filtered)
+            for i = 1, maxC do
+                if filtered[i] and filtered[i].Parent then
+                    dbg("xmas","gift " .. i .. "/" .. maxC .. " " .. filtered[i].Name, true)
+                    U.collectGift(filtered[i])
+                end
+            end
+            return
+        end
+    end
+    -- 4) Present Pad
+    if F.Xmas_PresentPad then
+        local pp = U.findPresentPad()
+        if pp then
+            dbg("xmas","present pad", true)
+            local pos = pp:IsA("BasePart") and pp.Position or pp:GetPivot().Position
+            tweenWait(pos + Vector3.new(0,3,0), S.TweenSpeed or 170)
+            task.wait(0.4)
+            local pr = pp:FindFirstChildWhichIsA("ProximityPrompt", true)
+            if pr then pcall(fireproximityprompt, pr) end
+            task.wait(0.4)
+            return
+        end
+    end
+    -- 5) Chimney Room entry
+    if F.Xmas_Chimney then
+        local cr = U.findChimneyRoom()
+        if cr and RoomManager then
+            dbg("xmas","chimney room", true)
+            local pos = cr:GetPivot().Position
+            tweenWait(pos + Vector3.new(0,5,0), S.TweenSpeed or 170)
+            pcall(function() X.FS(RoomManager, "EnterRoom", cr) end)
+            pcall(function() X.FS(RoomManager, "Enter", cr.Name) end)
+            task.wait(1)
+            return
+        end
+    end
+    -- 6) Krampus Express
+    if F.Xmas_KrampusExpress and XmasKrampusExpress then
+        pcall(function() X.FS(XmasKrampusExpress, "Board") end)
+        pcall(function() X.FS(XmasKrampusExpress) end)
+        dbg("xmas","boarded express", true)
+        task.wait(1)
+        return
+    end
+    -- 7) Krampus Gate
+    if F.Xmas_KrampusGate and XmasKrampusGate then
+        pcall(function() X.FS(XmasKrampusGate, "Enter") end)
+        pcall(function() X.FS(XmasKrampusGate) end)
+        dbg("xmas","entered gate", true)
+        task.wait(1)
+        return
+    end
+    -- 8) Santa quest
+    if F.Xmas_SantaQuest and XmasSanta then
+        pcall(function() X.IS(XmasSanta, "Start") end)
+        pcall(function() X.IS(XmasSanta) end)
+        pcall(function() X.CF("ChristmasSanta") end)
+        dbg("xmas","santa quest", true)
+        task.wait(1)
+        return
+    end
+    -- 9) Tree Elf quest
+    if F.Xmas_TreeElf and XmasTreeElf then
+        pcall(function() X.IS(XmasTreeElf, "Start") end)
+        pcall(function() X.IS(XmasTreeElf) end)
+        dbg("xmas","tree elf quest", true)
+        task.wait(1)
+        return
+    end
+    -- 10) Candy Cane farm
+    if F.Xmas_CandyFarm then
+        farmMaterial("Candy Cane")
+        return
+    end
+    -- 11) Sleigh (if boat-replacement vehicle)
+    if F.Xmas_Sleigh and XmasSleigh then
+        pcall(function() X.FS(XmasSleigh, "Spawn") end)
+        dbg("xmas","sleigh spawn", true)
+        task.wait(2)
+        return
+    end
+    dbg("xmas","nothing enabled matched")
+end
+
+--==[ PREHISTORIC ISLAND — VERIFIED from PrehistoricIslandClient.lua dump ]==--
+-- Dragon Eggs at workspace.Map.PrehistoricIsland.Core.SpawnedDragonEggs
+-- Tag: "PrehistoricIslandDragonEgg". Each egg has a ProximityPrompt.
+-- Must have attribute LP:GetAttribute("PrehistoricIslandParticipant") = true to interact
+getgenv().xSern_prehistoric = (function()
+    local function findEggs()
+        local map = workspace:FindFirstChild("Map")
+        local pi = map and map:FindFirstChild("PrehistoricIsland")
+        local core = pi and pi:FindFirstChild("Core")
+        local sp = core and core:FindFirstChild("SpawnedDragonEggs")
+        if not sp then return {} end
+        local eggs = {}
+        for _, egg in sp:GetChildren() do
+            local prompt = egg:FindFirstChildWhichIsA("ProximityPrompt", true)
+            if prompt then table.insert(eggs, {model=egg, prompt=prompt}) end
+        end
+        return eggs
+    end
+    return { run = function(dist, tween, S, dbg)
+        local map0 = workspace:FindFirstChild("Map"); local pi0 = map0 and map0:FindFirstChild("PrehistoricIsland")
+        X.probe("prehistoric", "island=%s eggs=%d participant=%s", pi0 and pi0:GetFullName() or "none", #findEggs(),
+            tostring(LP:GetAttribute("PrehistoricIslandParticipant")))
+        if pi0 then X.dumpObj("prehistoric", pi0, 25) end
+        local eggs = findEggs()
+        if #eggs == 0 then
+            dbg("prehistoric","no eggs - traveling to island", true)
+            local map = workspace:FindFirstChild("Map")
+            local pi = map and map:FindFirstChild("PrehistoricIsland")
+            if pi then tween(pi:GetPivot().Position + Vector3.new(0, 50, 10), S.TweenSpeed or 170) end
+            task.wait(2); return
+        end
+        table.sort(eggs, function(a,b) return dist(a.model) < dist(b.model) end)
+        local t = eggs[1]
+        dbg("prehistoric","collecting egg " .. t.model.Name .. " (" .. #eggs .. " left)", true)
+        tween(t.model:GetPivot().Position + Vector3.new(0, 3, 0), S.TweenSpeed or 170)
+        task.wait(0.3)
+        if dist(t.model:GetPivot()) <= 30 then
+            pcall(fireproximityprompt, t.prompt); task.wait(0.5)
+        end
+    end }
+end)()
+local function autoPrehistoricIsland() getgenv().xSern_prehistoric.run(dist, tween, S, dbg) end
+
+--==[ BLUE MOON / KITSUNE — VERIFIED from BlueMoonClient.lua dump ]==--
+-- Lighting:GetAttribute("IsBlueMoon") = true during event
+-- Kitsune Island at workspace.Map.KitsuneIsland.optimizedcylinder
+-- Blue Embers spawn 200-250 studs from player, collected via Touched event
+-- RE/CollectBlueEmber:FireServer() fires on touch (auto)
+getgenv().xSern_bluemoon = (function()
+    local function findEmbers()
+        local embers = {}
+        for _, v in workspace:GetChildren() do
+            if v:IsA("Model") or v.Name:find("Ember") then
+                local p = v:IsA("Model") and v.PrimaryPart or v
+                if p and p:GetAttribute("ParticleScale") and not p:GetAttribute("IsPlayerEmber") then
+                    table.insert(embers, p)
+                end
+            end
+        end
+        return embers
+    end
+    return { findEmbers = findEmbers }
+end)()
+local function autoBlueMoon()
+    do
+        local ki0 = findKitsuneIsland()
+        X.probe("bluemoon", "isBlueMoon=%s moonPhase=%s island=%s embers=%d", tostring(isBlueMoon()), tostring(Lighting:GetAttribute("MoonPhase")),
+            ki0 and ki0:GetFullName() or "none", #getgenv().xSern_bluemoon.findEmbers())
+        if ki0 then X.dumpObj("bluemoon", ki0, 25) end
+    end
+    if not isBlueMoon() then
+        dbg("bluemoon","not Blue Moon time - waiting")
+        task.wait(5)
+        return
+    end
+    local ki = findKitsuneIsland()
+    if ki then
+        local cyl = ki:FindFirstChild("optimizedcylinder") or ki.PrimaryPart
+        if cyl and dist(cyl) > 2000 then
+            dbg("bluemoon","traveling to Kitsune Island", true)
+            tweenBoat(cyl.Position)
+            return
+        end
+    end
+    -- VERIFIED (DialoguesList.lua BlueMoonShrine): TouchKitsuneStatue:FireServer() then KitsuneStatuePray:InvokeServer()
+    if ki and (X._prayAt or 0) + 15 < tick() then
+        X._prayAt = tick()
+        local net = RS.Modules:FindFirstChild("Net")
+        local touch = net and net:FindFirstChild("RE/TouchKitsuneStatue")
+        local pray = net and net:FindFirstChild("RF/KitsuneStatuePray")
+        if touch then pcall(function() X.FS(touch) end) end
+        if pray then
+            local ok, r = pcall(function() return X.IS(pray) end)
+            dbg("bluemoon", "shrine pray -> " .. tostring(ok and r), true)
+        end
+    end
+    -- collect embers
+    local embers = getgenv().xSern_bluemoon.findEmbers()
+    if #embers == 0 then
+        dbg("bluemoon","no embers - waiting for spawn")
+        task.wait(1)
+        return
+    end
+    table.sort(embers, function(a,b) return dist(a) < dist(b) end)
+    for i = 1, math.min(3, #embers) do
+        local e = embers[i]
+        if e and e.Parent then
+            dbg("bluemoon","touching ember " .. i .. "/" .. #embers, true)
+            tween(e.Position + Vector3.new(0, 1, 0), S.TweenSpeed or 170)
+            task.wait(0.2)
+        end
+    end
+end
+
+--==[ FRUIT ]==--
+local function findWorldFruit()
+    for _, v in workspace:GetChildren() do
+        if v.Name:find("Fruit") and v.Name ~= "Fruit " and (v:IsA("Tool") or v:IsA("Model"))
+           and v:FindFirstChild("Handle", true) and not Players:GetPlayerFromCharacter(v) then return v end
+    end
+end
+local function snipeFruit(target)
+    local f0 = findWorldFruit()
+    if f0 then X.dumpObj("fruit", f0, 10) else X.probe("fruit", "no world fruit found (filter: Tool/Model + Handle, name contains Fruit)") end
+    local f = findWorldFruit(); if not f then return end
+    if target and target ~= "any" and not f.Name:lower():find(target:lower()) then return end
+    dbg("fruit","sniping " .. f.Name)
+    local pos = f:IsA("Model") and f:GetPivot().Position or f.Position
+    tweenWait(pos + Vector3.new(0, 3, 0), 400)
+    task.wait(0.2)
+    local _, r = getChar()
+    if f:IsA("Tool") then
+        if r then pcall(firetouchinterest, r, f.Handle or f, 0); pcall(firetouchinterest, r, f.Handle or f, 1) end
+    else
+        for _, p in f:GetDescendants() do
+            if p:IsA("BasePart") then pcall(firetouchinterest, r, p, 0); pcall(firetouchinterest, r, p, 1) end
+        end
+    end
+end
+local function isRaining()
+    for _, g in LP.PlayerGui:GetDescendants() do
+        if g:IsA("TextLabel") and g.Text and (g.Text:find("fruit has spawned") or g.Text:find("Fruit rain") or g.Text:find("raining")) then return true end
+    end
+    return false
+end
+
+--==[ DRACO TRIAL — VERIFIED from DialoguesList.lua:3510 ]==--
+-- Remote: ReplicatedStorage.Remotes.DracoTrial:InvokeServer() (NO ARGS)
+-- NPC: "Draco Statue" (NPCList.lua:1158) with DialoguesList.DracoStatue
+-- Trial flow: talk to statue → fire remote → enter arena → collect relics → extract
+local function autoDracoTrial()
+    do
+        local npcs0 = workspace:FindFirstChild("NPCs"); local names = {}
+        for _, v in safeChildren(npcs0) do if v.Name:find("Draco") then table.insert(names, v.Name) end end
+        X.probe("draco", "race=%s draco NPCs: %s remote=%s", tostring(LP.Data.Race.Value), table.concat(names, ","), tostring(DracoTrial ~= nil))
+    end
+    if not DracoTrial then dbg("draco","no DracoTrial remote",true); return end
+    local statue
+    local npcs = workspace:FindFirstChild("NPCs")
+    if npcs then
+        for _, v in npcs:GetChildren() do
+            if v.Name == "Draco Statue" or v.Name:find("Draco") then statue = v; break end
+        end
+    end
+    if not statue or not statue:FindFirstChild("HumanoidRootPart") then
+        dbg("draco","no Draco Statue in workspace - V5 area needed",true); task.wait(2); return
+    end
+    local hrp = statue.HumanoidRootPart
+    if dist(hrp) > 30 then
+        dbg("draco","approaching Statue @ " .. math.floor(hrp.Position.X) .. "," .. math.floor(hrp.Position.Z),true)
+        tween(hrp.Position + Vector3.new(0, 3, 5), S.TweenSpeed or 170)
+        task.wait(1.5); return
+    end
+    dbg("draco","firing DracoTrial()",true)
+    local ok, r = pcall(function() return X.IS(DracoTrial) end)
+    if ok then notify("Draco", "Trial started!", 5) end
+    task.wait(3)
+end
+
+--==[ RAIDS v4 ]==--
+local RaidCtl = {raiding = false}
+if RS.Remotes:FindFirstChild("Raids") then
+    trackConn(RS.Remotes.Raids.OnClientEvent:Connect(function(a)
+        RaidCtl.raiding = (a == "StartTimer")
+        dbg("raid","state: " .. tostring(a), true)
+    end))
+end
+local function usableFruit()
+    if not IRS then return end
+    for _, v in IRS:GetItems(KEYS.QUANTITY) do
+        local item = MATCH(v.ItemId)._ok
+        if item.Display.Category == "Blox Fruit" and item.Quality.MoneyPrice < 1000000 then return item.Index.StorageKey end
+    end
+end
+--==[ SLOW-PUNCH KILL - locked hover, no gravity fall, per-hit server register ]==--
+-- old version: set CFrame once per hit, gap between hits = gravity pulls you down = damage
+-- fixed version: RenderStepped lock on CFrame + PlatformStand = TRUE so no fall physics
+local function slowPunchTarget(target, maxWait)
+    if not target or not target:FindFirstChild("HumanoidRootPart") then return false end
+    maxWait = maxWait or 6
+    local hum = target:FindFirstChild("Humanoid")
+    if not hum or hum.Health <= 0 then return false end
+    local hrp = target.HumanoidRootPart
+    local offset = Vector3.new(0, S.AttackHeight or 15, S.AttackOffset or 4)
+    -- move into position first
+    tween(hrp.Position + offset, S.TweenSpeed or 170)
+    local t0 = tick()
+    while dist(hrp) > 40 and (tick() - t0) < 3 do
+        if X.Killed or hum.Health <= 0 then return hum.Health <= 0 end
+        task.wait(0.05)
+    end
+    -- equip based on raid weapon choice (Melee default, Sword if user picks)
+    equipByTooltip(F.RaidWeapon or "Melee")
+    pcall(sethiddenproperty, LP, "SimulationRadius", math.huge)
+    -- LOCK character above target - no gravity, no fall
+    local _, r, h = getChar()
+    if not r or not h then return false end
+    h.PlatformStand = true  -- disable physics/walk - no gravity acts
+    local lockConn = RunService.Heartbeat:Connect(function()
+        if not hrp.Parent or hum.Health <= 0 or X.Killed then return end
+        local c, r2 = getChar()
+        if r2 and hrp.Parent then
+            r2.CFrame = CFrame.new(hrp.Position + offset)
+            r2.AssemblyLinearVelocity = Vector3.new()
+            r2.AssemblyAngularVelocity = Vector3.new()
+        end
+    end)
+    local punchDelay = S.RaidPunchDelay or 0.15
+    local t1 = tick()
+    while hum and hum.Health > 0 and (tick() - t1) < maxWait and not X.Killed do
+        pcall(function() getgenv().xSern_nativeAttack(hrp.Position) end)
+        task.wait(punchDelay)
+    end
+    lockConn:Disconnect()
+    if h and h.Parent then h.PlatformStand = false end
+    return hum and hum.Health <= 0
+end
+
+--==[ ISLAND-TO-ISLAND for raids (from recon Locations.Island 1..5) ]==--
+-- confirmed from recon: Island 1..4 at X=~82700-82900 in raid dimension
+
+local function autoDarkRaid()
+    X.probe("raid", "raiding=%s summonedAt=%s microchip=%s beli=%d sea=%s", tostring(RaidCtl.raiding), tostring(X._raidSummonedAt),
+        tostring(hasItem("Special Microchip")), LP.Data.Beli.Value, World.Current())
+    -- BLOCK: just finished a raid, don't re-enter for 30s
+    if X._raidEndedAt and (tick() - X._raidEndedAt) < 30 then
+        dbg("raid","post-raid cooldown (" .. math.floor(30 - (tick() - X._raidEndedAt)) .. "s left)")
+        task.wait(2)
+        return
+    end
+    -- prevent re-summoning: if we already summoned recently, just WAIT for raid to start
+    if X._raidSummonedAt and (tick() - X._raidSummonedAt) < 60 then
+        if RaidCtl.raiding then
+            -- raid started! proceed to combat below
+        else
+            dbg("raid","waiting for teleport to raid dim... (" .. math.floor(tick() - X._raidSummonedAt) .. "s)")
+            task.wait(1)
+            return
+        end
+    end
+    if not RaidCtl.raiding then
+        -- prep dungeon
+        if not hasItem("Special Microchip") then
+            if LP.Data.Beli.Value >= 100000 then
+                pcall(function() X.CF("RaidsNpc", "Select", "Dark") end)
+            else
+                local fruit = usableFruit()
+                if fruit then pcall(function() X.CF("LoadFruit", fruit) end); task.wait(0.5)
+                    pcall(function() X.CF("RaidsNpc", "Select", "Dark") end)
+                end
+            end
+        end
+        -- summon via exact recon-confirmed path
+        if World.Sea2() then
+            local ci = workspace:FindFirstChild("Map") and workspace.Map:FindFirstChild("CircleIsland")
+            if ci and ci:FindFirstChild("RaidSummon2") then
+                local cd = ci.RaidSummon2:FindFirstChildWhichIsA("ClickDetector", true)
+                if cd then pcall(fireclickdetector, cd) end
+            end
+        elseif World.Sea3() then
+            tweenWait(Vector3.new(-5018, 315, -2828), S.TweenSpeed or 170); task.wait(1)
+            -- EXACT path from recon: Workspace.Map.Boat Castle.RaidSummon2.Button.Main.ClickDetector
+            local bc = workspace:FindFirstChild("Map") and workspace.Map:FindFirstChild("Boat Castle")
+            local rs = bc and bc:FindFirstChild("RaidSummon2")
+            local btn = rs and rs:FindFirstChild("Button")
+            local main = btn and btn:FindFirstChild("Main")
+            local cd = main and main:FindFirstChildWhichIsA("ClickDetector")
+            if cd then
+                pcall(fireclickdetector, cd)
+                X._raidSummonedAt = tick()  -- block re-summon for 60s
+                dbg("raid","summon clicked, waiting teleport", true)
+            end
+        end
+        local t0 = tick()
+        repeat task.wait(0.25) until RaidCtl.raiding or (tick() - t0) >= 60
+        if not RaidCtl.raiding then
+            dbg("raid","summon timeout, aborting raid cycle", true)
+            X._raidSummonedAt = nil
+            return
+        end
+    end
+    -- raid active: STRICT target filter — only real raid enemies, never NPCs
+    local wasRaiding = true
+    pcall(sethiddenproperty, LP, "SimulationRadius", math.huge)
+    local function isValidRaidEnemy(v)
+        if not v or not v.Parent then return false end
+        if v.Parent.Name ~= "Enemies" then return false end  -- must be in workspace.Enemies
+        if CS:HasTag(v, "NPC") then return false end
+        if v.Name:find("MISC") or v.Name:find("Shopkeeper") or v.Name:find("Dealer") or v.Name:find("Vendor") then return false end
+        local hrp = v:FindFirstChild("HumanoidRootPart")
+        local hum = v:FindFirstChild("Humanoid")
+        if not hrp or not hum then return false end
+        if hum.Health <= 0 then return false end
+        if hum.MaxHealth < 500 then return false end  -- safezone NPCs have low HP
+        return true
+    end
+    local currentIslandIdx = 1
+    local noEnemyTicks = 0
+    while RaidCtl.raiding and F.Raid_Dark and not X.Killed do
+        -- find NEAREST valid enemy
+        local best, bd
+        for _, v in safeEnemies() do
+            if isValidRaidEnemy(v) then
+                local d = dist(v.HumanoidRootPart)
+                if not bd or d < bd then best, bd = v, d end
+            end
+        end
+        if best then
+            noEnemyTicks = 0
+            dbg("raid","target: " .. best.Name .. " (maxhp " .. math.floor(best.Humanoid.MaxHealth) .. ") @ " .. math.floor(bd), true)
+            slowPunchTarget(best, 8)
+        else
+            if not RaidCtl.raiding then
+                dbg("raid","raid ended during combat", true)
+                break
+            end
+            noEnemyTicks = noEnemyTicks + 1
+            if noEnemyTicks >= 2 then
+                -- Islands coords change per raid - re-read them FRESH every time
+                currentIslandIdx = (currentIslandIdx % 5) + 1
+                local wo = workspace:FindFirstChild("_WorldOrigin")
+                local locs = wo and wo:FindFirstChild("Locations")
+                local isl = locs and locs:FindFirstChild("Island " .. currentIslandIdx)
+                if isl and isl:IsA("BasePart") and RaidCtl.raiding then
+                    local pos = isl.Position  -- fresh read, this raid's coords
+                    dbg("raid","Island " .. currentIslandIdx .. " @ " .. math.floor(pos.X) .. "," .. math.floor(pos.Y) .. "," .. math.floor(pos.Z), true)
+                    tweenWait(pos + Vector3.new(0, 30, 0), S.TweenSpeed or 170)
+                    task.wait(1)  -- let enemies stream
+                else
+                    dbg("raid","Island " .. currentIslandIdx .. " missing, retry", true)
+                    task.wait(2)
+                end
+                noEnemyTicks = 0
+            else
+                dbg("raid","no enemies here, waiting...", true)
+                task.wait(1)
+            end
+        end
+        task.wait(0.1)
+    end
+    X._raidSummonedAt = nil  -- allow next raid summon
+    X._raidEndedAt = tick()  -- 30s cooldown before next raid
+    dbg("raid","loop ended, 30s cooldown", true)
+    U.sendHook("Raid", "raid finished", 15105570)
+    -- DO NOT disable Raid_Dark toggle - user wants auto-re-raid
+    -- but use cooldown to prevent tweening to stale Island coords during dim-transition
+end
+
+--==[ STATS / HAKI ]==--
+-- auto stats with weight-based distribution per priority
+local function autoStats()
+    local pts = LP.Data.Points.Value
+    if pts <= 0 then return end
+    local prio = F.StatPriority or "Melee"
+    -- weights per priority: {Melee, Defense, Sword, Gun, DevilFruit}
+    local weights = {
+        ["Melee"]  = {Melee=4, Defense=1},
+        ["Sword"]  = {Sword=4, Defense=1},
+        ["Gun"]    = {Gun=4, Defense=1},
+        ["Fruit"]  = {DevilFruit=4, Defense=1},
+        ["Balanced"] = {Melee=2, Defense=2, Sword=1},
+    }
+    local w = weights[prio] or weights.Melee
+    local totalW = 0; for _, v in pairs(w) do totalW = totalW + v end
+    for stat, weight in pairs(w) do
+        local allocation = math.floor(pts * weight / totalW)
+        if allocation > 0 then
+            pcall(function() X.CF("AddPoint", stat, allocation) end)
+        end
+    end
+end
+local function buyHaki()
+    local c = LP.Character; if not c then return end
+    local beli = LP.Data.Beli.Value
+    if not CS:HasTag(c, "Buso")  and beli >= 25000  then pcall(function() X.CF("BuyHaki","Buso")  end) end
+    if not CS:HasTag(c, "Geppo") and beli >= 10000  then pcall(function() X.CF("BuyHaki","Geppo") end) end
+    if not CS:HasTag(c, "Soru")  and beli >= 100000 then pcall(function() X.CF("BuyHaki","Soru")  end) end
+end
+
+--==[ CODES ]==--
+local redeem
+do
+    local CODES = {"EASTEREXP","XMASEXP","SNOWDAY","HOHOHO","FROSTEXP","SANTA2026","CHRISTMASUPDATE","XMAS2026","KRAMPUS2026","SLEIGH","FESTIVE",
+        "kittgaming","Sub2UncleKizaru","TantaiGaming","StrawHatMaine","Axiore","Magicbus","Starcodeheo","Bluxxy","Enyu_is_Pro","JCWK",
+        "Sub2CaptainMaui","Sub2Fer999","Sub2NoobMaster123","Sub2Daigrock","Sub2OfficialNoobie","TheGreatAce"}
+    redeem = function()
+        for _, c in CODES do pcall(function() X.IS(RS.Remotes.Redeem, c) end) end
+        dbg("code","attempted " .. #CODES .. " codes")
+    end
+end
+
+--==[ ESP - safe, interval-based ]==--
+function U.clearESPTag(tag)
+    pcall(function()
+        for _, m in workspace:GetDescendants() do
+            if m and m.Name == tag and (m:IsA("Highlight") or m:IsA("BillboardGui")) then m:Destroy() end
+        end
+    end)
+    pcall(function()
+        for _, p in Players:GetPlayers() do
+            if p.Character then
+                for _, m in p.Character:GetDescendants() do
+                    if m and m.Name == tag then m:Destroy() end
+                end
+            end
+        end
+    end)
+end
+function U.mkESP(obj, text, color, tag)
+    if not obj then return end
+    if not (obj:IsA("Model") or obj:IsA("BasePart")) then return end
+    -- find existing BillboardGui + Highlight separately (same tag name)
+    local existingBG, existingHL
+    for _, c in obj:GetChildren() do
+        if c.Name == tag then
+            if c:IsA("BillboardGui") then existingBG = c
+            elseif c:IsA("Highlight") then existingHL = c end
+        end
+    end
+    if existingBG then
+        -- update text + color each tick (fixes stale distance)
+        local tl = existingBG:FindFirstChildOfClass("TextLabel")
+        if tl then
+            tl.Text = text
+            tl.TextColor3 = color
+        end
+        -- re-adornee if PrimaryPart changed (character respawn etc)
+        if obj:IsA("Model") and existingBG.Adornee == nil then
+            existingBG.Adornee = obj.PrimaryPart or obj:FindFirstChild("HumanoidRootPart") or obj:FindFirstChildWhichIsA("BasePart")
+        end
+        if existingHL then existingHL.FillColor = color end
+        return
+    end
+    pcall(function()
+        local h = Instance.new("Highlight")
+        h.Name = tag; h.FillColor = color; h.OutlineColor = Color3.new(1,1,1)
+        h.FillTransparency = 0.6; h.OutlineTransparency = 0
+        h.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+        h.Parent = obj
+        local bg = Instance.new("BillboardGui")
+        bg.Name = tag
+        bg.Adornee = (obj:IsA("Model") and (obj.PrimaryPart or obj:FindFirstChild("HumanoidRootPart") or obj:FindFirstChildWhichIsA("BasePart"))) or obj
+        bg.Size = UDim2.new(0, 200, 0, 40); bg.AlwaysOnTop = true
+        bg.StudsOffset = Vector3.new(0, 3, 0); bg.Parent = obj
+        local tl = Instance.new("TextLabel", bg)
+        tl.Size = UDim2.new(1,0,1,0); tl.BackgroundTransparency = 1
+        tl.Text = text; tl.TextColor3 = color; tl.TextStrokeTransparency = 0
+        tl.Font = Enum.Font.GothamBold; tl.TextSize = 13
+    end)
+end
+local ESPThread
+function U.startESP()
+    if ESPThread then return end
+    ESPThread = trackThread(task.spawn(function()
+        while not X.Killed do
+            if not F.ESPMaster then task.wait(0.5); continue end
+            pcall(function()
+            if F.ESPPlayers then
+                for _, p in Players:GetPlayers() do
+                    if p ~= LP and p.Character and p.Character:FindFirstChild("HumanoidRootPart") then
+                        local _, r = getChar()
+                        if r then
+                            local d = math.floor((p.Character.HumanoidRootPart.Position - r.Position).Magnitude)
+                            U.mkESP(p.Character, p.Name .. " [" .. d .. "]", Color3.fromRGB(255,80,80), "xSernESP_Player")
+                        end
+                    end
+                end
+            end
+            if F.ESPChests then
+                for _, v in workspace:GetDescendants() do
+                    if v and (v.Name == "Chest1" or v.Name == "Chest2" or v.Name == "Chest3") and v:IsA("BasePart") then
+                        U.mkESP(v, "Chest " .. v.Name:sub(-1), Color3.fromRGB(255,215,0), "xSernESP_Chest")
+                    end
+                end
+            end
+            if F.ESPFruits then
+                for _, v in workspace:GetChildren() do
+                    if v.Name and v.Name:find("Fruit") and v.Name ~= "Fruit " then
+                        U.mkESP(v, v.Name, Color3.fromRGB(80,255,255), "xSernESP_Fruit")
+                    end
+                end
+            end
+            if F.ESPBosses then
+                for _, v in safeEnemies() do
+                    if v:FindFirstChild("Humanoid") and v.Humanoid.MaxHealth >= 10000 then
+                        U.mkESP(v, v.Name .. " [" .. math.floor(v.Humanoid.Health) .. "]", Color3.fromRGB(255,0,255), "xSernESP_Boss")
+                    end
+                end
+            end
+            if F.ESPGifts then
+                for _, f in {workspace:FindFirstChild("ChristmasGiftBoxes"), workspace:FindFirstChild("ChristmasGiftSacks")} do
+                    for _, v in safeChildren(f) do
+                        if v:IsA("Model") then U.mkESP(v, "Gift", Color3.fromRGB(255,80,80), "xSernESP_Gift") end
+                    end
+                end
+            end
+            end)
+            task.wait(S.ESPInterval or 0.2)
+        end
+    end))
+end
+function U.stopESP()
+    if ESPThread then pcall(function() task.cancel(ESPThread) end); ESPThread = nil end
+    for _, t in {"xSernESP_Player","xSernESP_Chest","xSernESP_Fruit","xSernESP_Boss","xSernESP_Gift"} do U.clearESPTag(t) end
+end
+
+--==[ SERVER / UTIL ]==--
+function U.rejoin() TPS:TeleportToPlaceInstance(game.PlaceId, game.JobId, LP) end
+function U.hopLow(max)
+    max = max or 5
+    for i = 1, 50 do
+        local ok, srv = pcall(function() return RS.__ServerBrowser:InvokeServer(i) end)
+        if ok and type(srv) == "table" then
+            for id, v in srv do
+                if v.Count and v.Count <= max then return RS.__ServerBrowser:InvokeServer("teleport", id) end
+            end
+        end
+    end
+end
+
+--==[ WEBHOOK ]==--
+function U.sendHook(title, desc, color)
+    if X.Webhook.url == "" then return end
+    local body = {username="xSerndev", embeds={{title=title, description=desc, color=color or 5814783, footer={text=LP.Name .. " | " .. os.date("%H:%M:%S")}}}}
+    local req = http_request or request or (syn and syn.request) or (fluxus and fluxus.request)
+    if not req then return end
+    pcall(function() req({Url=X.Webhook.url, Method="POST", Headers={["Content-Type"]="application/json"}, Body=HttpService:JSONEncode(body)}) end)
+end
+
+--==[ ANTI AC + ANTI AFK (silent) ]==--
+-- BLOCKED REMOTES = outbound calls that trigger server teleport-snap-back + ban detection
+-- found via reverse engineering: CheckTeleportGlitchFix, Validator, Validator2, ClientLoDPosition
+safe("init", function()
+    assert(getrawmetatable and hookmetamethod)
+    -- ALWAYS blocked: pure anti-cheat/ban remotes (safe to always drop)
+    local alwaysBlocked = {
+        CheckTeleportGlitchFix = true,
+        TeleportDetect         = true,
+        CHECKER_1              = true,
+        CHECKER                = true,
+        GUI_CHECK              = true,
+        OneMoreTime            = true,
+        checkingSPEED          = true,
+        BANREMOTE              = true,
+        PERMAIDBAN             = true,
+        KICKREMOTE             = true,
+        BR_KICKPC              = true,
+        BR_KICKMOBILE          = true,
+    }
+    -- CONDITIONAL blocked: ONLY during sail/sea-event modes
+    -- ClientLoDPosition + Validator stream position/aim data
+    -- blocking them unconditionally breaks skill aim (attacks snap to camera)
+    -- v6.5: EMPTY. U31 CombatController fires Validator2 with every hit; blocking it killed all damage at sea.
+    local conditionalBlocked = {}
+    local function isInSailMode()
+        return F.AutoSeaEvent or F.AutoLeviathanOnly or F.AutoFrozenDim
+               or F.AutoRetrieveHeart or F.AutoLair or F.AutoKitsuneIsland
+               or F.AutoPrehistoricIsland or F.AutoMirageIsland or F.AutoTreasureIsland
+    end
+    local old
+    old = hookmetamethod(game, "__namecall", newcclosure(function(self, ...)
+        if X.Killed then return old(self, ...) end
+        local method = getnamecallmethod and getnamecallmethod() or ""
+        if (method == "FireServer" or method == "InvokeServer") and self and self.Name then
+            local nm = self.Name
+            if alwaysBlocked[nm] then return end
+            if conditionalBlocked[nm] and isInSailMode() then return end
+        end
+        return old(self, ...)
+    end))
+    dbg("init","anti-TP: always-block pure ban remotes, conditional-block pos stream only during sail", true)
+end)
+
+local antiAfkConn
+function U.enableAntiAFK()
+    if antiAfkConn then return end
+    antiAfkConn = LP.Idled:Connect(function()
+        local vu = game:GetService("VirtualUser")
+        pcall(function() vu:CaptureController(); vu:ClickButton2(Vector2.new()) end)
+    end)
+    trackConn(antiAfkConn)
+end
+function U.disableAntiAFK()
+    if antiAfkConn then pcall(function() antiAfkConn:Disconnect() end); antiAfkConn = nil end
+end
+
+--==[ NO-COLLIDE - only during travel, not idle ]==--
+trackConn(RunService.Stepped:Connect(function()
+    if X.Killed then return end
+    if not travelMode then
+        if X._charNoCollide then
+            X._charNoCollide = false
+            local c0 = LP.Character
+            if c0 then for _, p in c0:GetDescendants() do
+                if p:IsA("BasePart") and (p.Name:find("Torso") or p.Name == "Head") then p.CanCollide = true end
+            end end
+        end
+        return
+    end
+    local _, _, hh = getChar()
+    if hh and hh.SeatPart then return end  -- seated on boat: keep collision
+    X._charNoCollide = true
+    local c = LP.Character
+    if c then for _, p in c:GetDescendants() do if p:IsA("BasePart") and p.CanCollide then p.CanCollide = false end end end
+end))
+
+--==[ WASD MACRO - pure VirtualInputManager keyboard sail ]==--
+-- From Input.lua: GetMoveVector() reads actual keyboard W/A/S/D state
+-- Driving.produce only runs if ServerSeatOccupant attribute = LP.UserId
+-- This macro fires REAL keypresses, game handles everything natively.
+getgenv().xSern_WASDMacro = (function()
+    local VIM = game:GetService("VirtualInputManager")
+    local Players = game:GetService("Players")
+    local LP = Players.LocalPlayer
+    local held = {W=false, A=false, S=false, D=false}
+    local targetPos = nil
+    local running = false
+    local lastLog = 0
+
+    local function key(k, down)
+        if held[k] == down then return end
+        held[k] = down
+        pcall(function()
+            VIM:SendKeyEvent(down, Enum.KeyCode[k], false, game)
+        end)
+    end
+
+    local function releaseAll()
+        for k in pairs(held) do key(k, false) end
+    end
+
+    local function pressOnly(set)
+        local wanted = {}
+        for _, k in ipairs(set) do wanted[k] = true end
+        for k in pairs(held) do
+            if not wanted[k] then key(k, false) end
+        end
+        for k in pairs(wanted) do key(k, true) end
+    end
+
+    local function findBoat()
+        local char = LP.Character
+        if not char then return nil, nil end
+        local h = char:FindFirstChildOfClass("Humanoid")
+        if h and h.SeatPart then
+            local seat = h.SeatPart
+            local b = seat
+            while b and b.Parent ~= workspace do b = b.Parent end
+            if b and b:IsA("Model") then
+                local eng = b:FindFirstChild("Engine") or b.PrimaryPart or b:FindFirstChildWhichIsA("BasePart")
+                return b, eng
+            end
+        end
+        return nil, nil
+    end
+
+    local function obstacleCast(boat, pos, dir, dist)
+        local rp = RaycastParams.new()
+        rp.FilterType = Enum.RaycastFilterType.Exclude
+        rp.FilterDescendantsInstances = {boat, LP.Character or Instance.new("Model")}
+        local hit = workspace:Raycast(pos + Vector3.new(0, 3, 0), dir.Unit * dist, rp)
+        if hit and hit.Instance then
+            local nm = hit.Instance.Name:lower()
+            if nm:find("water") or nm:find("terrain") or nm:find("ocean") then
+                return dist, false
+            end
+            return (hit.Position - pos).Magnitude, true
+        end
+        return dist, false
+    end
+
+    local function step()
+        if not targetPos then releaseAll(); return end
+        local bh0 = getgenv().xSern_BoatHack
+        if bh0 and bh0.inputHooked then releaseAll(); return end  -- hook drives sampleAxes(); don't double-steer
+        local boat, engine = findBoat()
+        if not boat or not engine then releaseAll(); return end
+        local pos = engine.Position
+        local look = engine.CFrame.LookVector
+        local flatLook = Vector3.new(look.X, 0, look.Z)
+        if flatLook.Magnitude < 0.01 then releaseAll(); return end
+        flatLook = flatLook.Unit
+
+        -- TIKI EXIT: als in tiki zone, stuur naar volgende recorded waypoint
+        local effTarget = targetPos
+        if getgenv().xSern_tikiExit and getgenv().xSern_tikiExit.getActiveWaypoint then
+            local wp = getgenv().xSern_tikiExit.getActiveWaypoint(pos)
+            if wp then effTarget = wp end
+        end
+
+        local to = Vector3.new(effTarget.X - pos.X, 0, effTarget.Z - pos.Z)
+        if to.Magnitude < 150 then
+            pressOnly({})
+            return
+        end
+        local toUnit = to.Unit
+
+        -- angle error: +ve = target is to the right, -ve = left
+        local cross = flatLook.X * toUnit.Z - flatLook.Z * toUnit.X
+        local dot = flatLook.X * toUnit.X + flatLook.Z * toUnit.Z
+        local angleErr = math.atan2(cross, dot)
+
+        -- obstacle avoidance: cast forward + 30° sides
+        local centerD, centerBlock = obstacleCast(boat, pos, flatLook, 250)
+        local keys = {"W"}
+        local override = nil
+
+        if centerBlock and centerD < 200 then
+            -- pick clearer side
+            local leftDir = Vector3.new(flatLook.X * math.cos(-math.rad(45)) - flatLook.Z * math.sin(-math.rad(45)),
+                                        0,
+                                        flatLook.X * math.sin(-math.rad(45)) + flatLook.Z * math.cos(-math.rad(45)))
+            local rightDir = Vector3.new(flatLook.X * math.cos(math.rad(45)) - flatLook.Z * math.sin(math.rad(45)),
+                                         0,
+                                         flatLook.X * math.sin(math.rad(45)) + flatLook.Z * math.cos(math.rad(45)))
+            local leftD = obstacleCast(boat, pos, leftDir, 400)
+            local rightD = obstacleCast(boat, pos, rightDir, 400)
+            if leftD > rightD then
+                override = "A"
+            else
+                override = "D"
+            end
+        end
+
+        if override then
+            table.insert(keys, override)
+        elseif math.abs(angleErr) > math.rad(5) then
+            if cross > 0 then
+                table.insert(keys, "D")  -- target is to right
+            else
+                table.insert(keys, "A")  -- target is to left
+            end
+        end
+
+        pressOnly(keys)
+
+        if tick() - lastLog > 2 then
+            lastLog = tick()
+            local pressed = ""
+            for k, v in pairs(held) do if v then pressed = pressed .. k end end
+            if X.logAllowed("") then print(string.format("[WASD] keys=[%s] angErr=%.1f° distToTgt=%d obst=%s(%d)",
+                pressed, math.deg(angleErr), math.floor(to.Magnitude),
+                tostring(centerBlock), math.floor(centerD))) end
+        end
+    end
+
+    local function startLoop()
+        if running then return end
+        running = true
+        task.spawn(function()
+            while running do
+                task.wait(0.1)
+                pcall(step)
+            end
+            releaseAll()
+        end)
+    end
+
+    return {
+        setTarget = function(v)
+            targetPos = v
+            -- also arm the Input hook (for Driving.produce path)
+            local bh = getgenv().xSern_BoatHack
+            if bh then
+                bh.sailTarget = v
+                bh.autoSteer = true
+            end
+            startLoop()
+        end,
+        clearTarget = function()
+            targetPos = nil
+            local bh = getgenv().xSern_BoatHack
+            if bh then
+                bh.sailTarget = nil
+                bh.autoSteer = false
+            end
+            releaseAll()
+        end,
+        stop = function()
+            targetPos = nil
+            running = false
+            releaseAll()
+        end,
+        isActive = function() return running and targetPos ~= nil end,
+        releaseAll = releaseAll,
+    }
+end)()
+
+--==[ TIKI EXIT PATH - recorded manual sail out of tiki sluis ]==--
+getgenv().xSern_tikiExit = (function()
+    local Path = {
+        Vector3.new(-17013.8, 23.9, 440.4),
+        Vector3.new(-17013.8, 23.9, 440.3),
+        Vector3.new(-17018.8, 23.9, 438.3),
+        Vector3.new(-17034.5, 23.9, 431.4),
+        Vector3.new(-17060.7, 23.9, 423.9),
+        Vector3.new(-17095.5, 23.9, 420.3),
+        Vector3.new(-17135.9, 23.9, 425.4),
+        Vector3.new(-17169.4, 23.9, 448.8),
+        Vector3.new(-17195.5, 23.9, 483.7),
+        Vector3.new(-17223.1, 24.0, 521.2),
+        Vector3.new(-17255.3, 23.9, 561.3),
+        Vector3.new(-17296.7, 23.9, 595.3),
+        Vector3.new(-17333.2, 23.9, 639.3),
+        Vector3.new(-17373.4, 23.9, 681.4),
+        Vector3.new(-17428.8, 23.9, 699.6),
+        Vector3.new(-17486.3, 23.9, 718.7),
+        Vector3.new(-17545.0, 24.0, 737.1),
+        Vector3.new(-17602.5, 24.0, 755.0),
+        Vector3.new(-17664.8, 24.0, 774.1),
+        Vector3.new(-17727.7, 24.0, 793.3),
+    }
+    local EXIT_END = Path[#Path]  -- (-17727, 793) in open water
+    return {
+        path = Path,
+        exitEnd = EXIT_END,
+        -- true als boot nog in tiki zone zit (binnen 2000 studs van eerste waypoint, en nog niet voorbij exit end)
+        needsExit = function(boatPos)
+            if not boatPos then return false end
+            local toFirst = (Vector2.new(boatPos.X, boatPos.Z) - Vector2.new(Path[1].X, Path[1].Z)).Magnitude
+            local toEnd = (Vector2.new(boatPos.X, boatPos.Z) - Vector2.new(EXIT_END.X, EXIT_END.Z)).Magnitude
+            return toFirst < 2000 and toEnd > 500
+        end,
+        -- DISABLED: tween put boat under water, char drowns. WASD only now.
+        doExit = function(boat, abortCheck) return end,
+        -- WASD waypoint targets: Input.sample hook steert naar deze reeks
+        getActiveWaypoint = function(boatPos)
+            if not boatPos then return nil end
+            local p2 = Vector2.new(boatPos.X, boatPos.Z)
+            local toFirst = (p2 - Vector2.new(Path[1].X, Path[1].Z)).Magnitude
+            local G = getgenv()
+            -- route finished: stay OFF until boat is far away (re-arms on next departure from the dock)
+            if G.xSern_tikiDone then
+                if toFirst > 2500 or toFirst < 40 then G.xSern_tikiDone = nil end
+                return nil
+            end
+            if toFirst >= 2000 then G.xSern_tikiIdx = nil; return nil end
+            local idx = G.xSern_tikiIdx
+            if not idx then
+                local bd; idx = 1
+                for i, wp in Path do
+                    local d = (p2 - Vector2.new(wp.X, wp.Z)).Magnitude
+                    if not bd or d < bd then bd, idx = d, i end
+                end
+            end
+            -- advance by PROGRESS, not by radius: passed waypoint i when we're past it along segment i -> i+1
+            while idx < #Path do
+                local a2 = Vector2.new(Path[idx].X, Path[idx].Z)
+                local b2 = Vector2.new(Path[idx + 1].X, Path[idx + 1].Z)
+                local seg = b2 - a2
+                local passed = seg.Magnitude > 0 and (p2 - a2):Dot(seg) / seg.Magnitude >= seg.Magnitude * 0.5
+                if (p2 - a2).Magnitude < 80 or passed then idx += 1 else break end
+            end
+            G.xSern_tikiIdx = idx
+            local last = Path[#Path]
+            local beyondEnd = (p2 - Vector2.new(Path[#Path - 1].X, Path[#Path - 1].Z)):Dot(
+                Vector2.new(last.X - Path[#Path - 1].X, last.Z - Path[#Path - 1].Z)) > 0
+            if idx >= #Path and (beyondEnd or (p2 - Vector2.new(last.X, last.Z)).Magnitude < 150) then
+                G.xSern_tikiDone, G.xSern_tikiIdx = true, nil
+                return nil  -- out of the sluice: hand over to danger steering
+            end
+            return Path[math.min(idx + 1, #Path)]
+        end,
+    }
+end)()
+
+--==[ BG LOOPS ]==--
+-- STUCK ESCAPE: CollisionGroup noclip + velocity push + CFrame bump
+getgenv().xSern_stuckEscape = (function()
+    local PS = game:GetService("PhysicsService")
+    pcall(function() PS:RegisterCollisionGroup("xSernNoclip") end)
+    pcall(function() PS:CollisionGroupSetCollidable("xSernNoclip", "Default", false) end)
+    return {
+        apply = function(b, enable)
+            if not b then return end
+            for _, p in b:GetDescendants() do
+                if p:IsA("BasePart") then
+                    pcall(function()
+                        p.CollisionGroup = enable and "xSernNoclip" or "Default"
+                        p.CanCollide = not enable
+                    end)
+                end
+            end
+        end
+    }
+end)()
+-- Count stuck events. After 2 fails → abandon boat, char-tween/fly to target.
+trackThread(task.spawn(function()
+    while not X.Killed do
+        task.wait(3)
+        if BoatHack.sailTarget and BoatHack.autoSteer then
+            local b = myBoat()
+            if b then
+                local engine = pickBoatPivot(b)
+                if engine then
+                    local pos = engine.Position
+                    local lastP = X._lastBoatPos
+                    X._lastBoatPos = pos
+                    if lastP and (pos - lastP).Magnitude < 40 then
+                        X._stuckCount = (X._stuckCount or 0) + 1
+                        dbg("sail", "STUCK #" .. X._stuckCount .. " (moved <40 studs in 3s)", true)
+                        local te = getgenv().xSern_tikiExit
+                        local inSluice = te and te.needsExit and te.needsExit(pos)
+                        local seatedFor = tick() - (X._seatedAt or 0)
+                        if X._stuckCount >= 3 and not inSluice and seatedFor > 12 then
+                            X._reverseUntil = tick() + 1.5
+                            X._dDir_sea, X._dDir_levi, X._dDir_frozen = nil, nil, nil
+                        end
+                    else
+                        X._stuckCount = 0
+                    end
+                end
+            end
+        else
+            X._lastBoatPos = nil
+            X._stuckCount = 0
+        end
+    end
+end))
+trackThread(task.spawn(function() while not X.Killed do task.wait(2.5) if F.AutoDodge and alive() then pcall(function() CommE:FireServer("Dodge", nil, 30, true, workspace:GetServerTimeNow()) end) end end end))
+trackThread(task.spawn(function() while not X.Killed do task.wait(1) if F.AutoStats then autoStats() end end end))
+-- auto secret levels loop (every 5s)
+trackThread(task.spawn(function()
+    while not X.Killed do
+        task.wait(5)
+        if F.AutoSecretLevels and alive() then safe("secret", autoSecretLevels) end
+    end
+end))
+-- auto prospector drill loop
+trackThread(task.spawn(function()
+    while not X.Killed do
+        task.wait(1)
+        if F.AutoProspector and alive() then safe("prospector", getgenv().xSern_autoProspector) end
+    end
+end))
+task.spawn(redeem)
+
+--==[ LAIRS — Update 31 Cave Dungeons ]==--
+-- VERIFIED (xsern_full_re 2026-12-27): Controllers/CaveEntryController.lua, Modules/CaveDungeon.lua
+--   gates   = BaseParts tagged "CaveGate" (CollectionService), attr "RiftKind"
+--   remote  = Net "RE/CaveGate": server -> client view table {blocked, lock, leaving, out} / true on enter-accepted
+--             client -> server FireServer("Enter") or FireServer("Leave") (only after a view with .leaving)
+--   inside  = CaveController:Holds(hrpPos); CaveController:GetSnapshot() -> {dungeon, caveId, name}
+-- ASSUMED: lair enemies live in workspace.Enemies (not confirmed in dump). RF/CaveDungeonAction args UNKNOWN -> unused.
+do
+    local Net = RS:FindFirstChild("Modules") and RS.Modules:FindFirstChild("Net")
+    local CaveGateRE = Net and Net:FindFirstChild("RE/CaveGate")
+    local CaveCtl
+    pcall(function() CaveCtl = require(RS.Controllers.CaveController) end)
+    local view, viewAt = nil, 0
+    if CaveGateRE then
+        trackConn(CaveGateRE.OnClientEvent:Connect(function(a)
+            if typeof(a) == "table" then view, viewAt = a, tick() else view = nil end
+        end))
+    end
+    local function holds(pos)
+        if not CaveCtl or not pos then return false end
+        local ok, h = pcall(function() return CaveCtl:Holds(pos) end)
+        return ok and h == true
+    end
+    local function inLair() local _, r = getChar(); return r ~= nil and holds(r.Position) end
+    local function nearestGate()
+        local best, bd
+        for _, g in CS:GetTagged("CaveGate") do
+            if g:IsA("BasePart") then
+                local d = dist(g)
+                if not bd or d < bd then best, bd = g, d end
+            end
+        end
+        return best, bd
+    end
+    X.LairInfo = function()
+        local snap; if CaveCtl then pcall(function() snap = CaveCtl:GetSnapshot() end) end
+        local g, d = nearestGate()
+        return ("inLair=%s cave=%s gate=%s"):format(tostring(inLair()),
+            snap and tostring(snap.name or snap.caveId) or "-", g and (math.floor(d) .. " studs") or "none streamed")
+    end
+    autoLair = function()
+        do
+            local g0, d0 = nearestGate()
+            X.probe("lair", "remote=%s ctl=%s inLair=%s gates=%d nearest=%s view=%s", tostring(CaveGateRE ~= nil), tostring(CaveCtl ~= nil),
+                tostring(inLair()), #CS:GetTagged("CaveGate"), g0 and (math.floor(d0) .. " studs") or "none", ser(view))
+            for _, tg in {"CaveDungeonDoor", "CaveDungeonKey", "CaveDungeonChest", "CaveDungeonCrate"} do
+                local n = #CS:GetTagged(tg); if n > 0 then X.probe("lair_" .. tg, "%s tagged=%d", tg, n) end
+            end
+            if g0 then X.dumpObj("lair", g0, 10) end
+        end
+        if not CaveGateRE then dbg("lair", "Net RE/CaveGate missing — build changed, re-dump", true); task.wait(3); return end
+        if inLair() then
+            local best, bd
+            for _, v in safeEnemies() do
+                local hrp, hum = v:FindFirstChild("HumanoidRootPart"), v:FindFirstChild("Humanoid")
+                if hrp and hum and hum.Health > 0 and holds(hrp.Position) then
+                    local d = dist(hrp)
+                    if not bd or d < bd then best, bd = v, d end
+                end
+            end
+            if best then
+                X._lairIdleSince = nil
+                slowPunchTarget(best, 8)
+                return
+            end
+            X._lairIdleSince = X._lairIdleSince or tick()
+            if F.Lair_AutoLeave and view and view.leaving then
+                dbg("lair", "lair cleared, leaving", true)
+                view = nil; X.FS(CaveGateRE, "Leave"); X._lairIdleSince = nil
+            end
+            task.wait(1)
+            return
+        end
+        local g = nearestGate()
+        if not g then dbg("lair", "no CaveGate streamed in — sail/tp near a lair"); task.wait(2); return end
+        if dist(g) > 10 then tweenWait(g.Position + Vector3.new(0, 3, 0), S.TweenSpeed or 170); task.wait(0.5); return end
+        if view and tick() - viewAt < 10 and not view.leaving then
+            if view.blocked or view.lock then dbg("lair", "gate blocked/locked: " .. tostring(view.blocked or view.lock), true); task.wait(3); return end
+            dbg("lair", "entering lair", true)
+            view = nil; X.FS(CaveGateRE, "Enter")
+            task.wait(3)
+        else
+            task.wait(0.5)  -- standing on gate, waiting for server view push
+        end
+    end
+end
+
+--==[ CHRISTMAS 2026 — Secret Santa quests ]==--
+-- VERIFIED from DialoguesList/NPCs/SecretSanta.lua:
+--   Net RF/InteractChristmasNPC:InvokeServer() -> (text, accepted:boolean, questIdx) | "CompletedAll"
+--   Net RF/GetQuestsCompleted:InvokeServer() -> number completed (0..3)
+--   quest 1 = defeat 5 elf enemies near your level, 2 = destroy 5 red magic trees, 3 = collect 3 holiday chests
+-- UNKNOWN: entity names of red trees and holiday chests -> those two stay gated (log only).
+do
+    local Net = RS:FindFirstChild("Modules") and RS.Modules:FindFirstChild("Net")
+    local InteractRF = Net and Net:FindFirstChild("RF/InteractChristmasNPC")
+    local CompletedRF = Net and Net:FindFirstChild("RF/GetQuestsCompleted")
+    getgenv().xSern_xmasSanta = function()
+        if not InteractRF then dbg("xmas", "RF/InteractChristmasNPC missing", true); return false end
+        if not X._xmasQuest or tick() - (X._xmasQuestAt or 0) > 30 then
+            local npcs = workspace:FindFirstChild("NPCs")
+            local npc
+            for _, v in safeChildren(npcs) do if v.Name:find("Santa") then npc = v; break end end
+            local hrp = npc and (npc:FindFirstChild("HumanoidRootPart") or npc.PrimaryPart)
+            if hrp and dist(hrp) > 15 then tweenWait(hrp.Position + Vector3.new(0, 3, 4), S.TweenSpeed or 170) end
+            local ok, text, accepted, idx = pcall(function() return X.IS(InteractRF) end)
+            X._xmasQuestAt = tick()
+            if not ok then dbg("xmas", "InteractChristmasNPC err " .. tostring(text), true); return false end
+            if text == "CompletedAll" then dbg("xmas", "Secret Santa: all 3 done", true); X._xmasQuest = "done"; return false end
+            X._xmasQuest = accepted and idx or X._xmasQuest
+            local done = CompletedRF and select(2, pcall(function() return X.IS(CompletedRF) end))
+            dbg("xmas", ("Santa quest=%s completed=%s"):format(tostring(X._xmasQuest), tostring(done)), true)
+        end
+        if X._xmasQuest == 1 then
+            local elf = findEnemyContains("Elf")
+            if elf and elf:FindFirstChild("HumanoidRootPart") then slowPunchTarget(elf, 8); return true end
+            dbg("xmas", "quest1: no Elf enemy streamed in")
+        elseif X._xmasQuest == 2 or X._xmasQuest == 3 then
+            dbg("xmas", "quest " .. X._xmasQuest .. ": target entity name unknown — do manually or dump workspace during quest")
+        end
+        return false
+    end
+end
+
+--==[ MAIN LOOP ]==--
+trackThread(task.spawn(function()
+    dbg("init","main loop armed", true)
+    while not X.Killed do
+        task.wait()
+        if not F.MasterToggle then continue end
+        if not alive() then task.wait(0.5); continue end
+        -- release boat anchor when all sail modes off
+        if X._boatAnchoredByUs and not (F.AutoSeaEvent or F.AutoLeviathanOnly
+            or F.AutoFrozenDim or F.AutoRetrieveHeart) then
+            releaseBoatAnchor()
+        end
+        if F.AutoBuyHaki and (X._hakiAt or 0) + 30 < tick() then X._hakiAt = tick(); buyHaki() end
+        if F.AutoFarmLevel then safe("farm", farmTick)
+        elseif F.AutoMastery then safe("mastery", masteryFarm, F.MasteryWeapon or "Melee")
+        elseif F.CitizenFarm then safe("citizen", citizenFarm)
+        elseif F.BartiloFarm then safe("bartilo", bartiloFarm)
+        elseif F.AutoFarmMaterial and F.MaterialTarget then safe("mat", farmMaterial, F.MaterialTarget)
+        elseif F.AutoBoss and F.BossTarget then safe("boss", autoBossTick)
+        elseif F.AutoLeviathanOnly then safe("levi", autoLeviathan)
+        elseif F.AutoFrozenDim then safe("frozen", autoFrozenDim)
+        elseif F.AutoRetrieveHeart then safe("heart", autoRetrieveHeart)
+        elseif F.AutoPrehistoricIsland then safe("prehistoric", autoPrehistoricIsland)
+        elseif F.AutoKitsuneIsland then safe("bluemoon", autoBlueMoon)
+        elseif F.AutoSeaEvent then safe("sea", autoSeaEvent)
+        elseif F.Raid_Dark then safe("raid", autoDarkRaid)
+        elseif F.AutoLair then safe("lair", autoLair)
+        elseif F.AutoChristmas then safe("xmas", autoChristmas)
+        elseif F.AutoFruitSniper then safe("fruit", snipeFruit, F.FruitTarget or "any")
+        elseif F.AutoRainWait then if isRaining() then safe("fruit", snipeFruit, "any") end
+        elseif F.AutoDraco then safe("draco", autoDracoTrial)
+        elseif F.AutoElite then
+            -- find an elite in workspace, else request spawn
+            local e = findEnemyContains("Diablo") or findEnemyContains("Deandre") or findEnemyContains("Urban") or findEnemyContains("Tyrant")
+            if e and e:FindFirstChild("HumanoidRootPart") then
+                tween(e.HumanoidRootPart.Position + Vector3.new(0, 20, 7), S.TweenSpeed or 280)
+                if dist(e.HumanoidRootPart) <= 80 then equipByTooltip(); attackNearby() end
+            else
+                if (X._eliteAt or 0) + 60 < tick() then X._eliteAt = tick(); getgenv().xSern_requestElite() end
+                task.wait(3)
+            end
+        end
+    end
+end))
+
+trackThread(task.spawn(function()
+    while not X.Killed do
+        task.wait(0.1)
+        if F.KillAura and alive() then
+            local r = S.KillAuraRange or 80
+            for _, v in safeEnemies() do
+                if v:FindFirstChild("HumanoidRootPart") and v:FindFirstChildOfClass("Humanoid") and v.Humanoid.Health > 0 and dist(v.HumanoidRootPart) <= r then
+                    v.Humanoid:ChangeState(15)
+                end
+            end
+            equipByTooltip(); attackNearby(r, true)
+        end
+    end
+end))
+
+--==[ SECRET LEVELS - from recon: TextLabel.Text="Secret Levels Available!" ]==--
+-- Secret Levels — moved to getgenv namespace to save registers at top-level
+getgenv().xSern_secretLevels = (function()
+    local function getLbl()
+        local hud = LP.PlayerGui:FindFirstChild("HUDRoot")
+        if not hud then return nil end
+        local ok, lbl = pcall(function()
+            return hud.Root.HUD.CoreSafeArea.LeftColumn.ExpAndLevel.Content.Bar.Exp
+        end)
+        return ok and lbl or nil
+    end
+    return {
+        run = function()
+            local lbl = getLbl()
+            if not lbl or not lbl.Text or not lbl.Text:lower():find("secret") then return end
+            -- v6.5: previous version spammed invented remote names. The real claim flow is not in the client dump.
+            if (X._secretLog or 0) + 60 < tick() then X._secretLog = tick(); dbg("secret", "label=" .. ser(lbl.Text) .. " path=" .. lbl:GetFullName() .. " — claim manually once and send the trace lines around it", true) end
+        end
+    }
+end)()
+autoSecretLevels = getgenv().xSern_secretLevels.run
+
+--==[ HIGH-XP CITIZEN & BARTILO QUESTS (recon confirmed) - inlined to save registers ]==--
+citizenFarm = function()
+    if not World.Sea3() then Travel.Sea3(); task.wait(2); return end
+    if Quest.Current == "" and (X._qAt or 0) + 5 < tick() then X._qAt = tick(); pcall(function() X.CF("StartQuest", "CitizenQuest", 1) end) end
+    local fp = findEnemy("Forest Pirate")
+    if fp and fp:FindFirstChild("HumanoidRootPart") then
+        tween(fp.HumanoidRootPart.Position + Vector3.new(0, 18, 6), S.TweenSpeed or 170)
+        if dist(fp.HumanoidRootPart) <= 80 then equipByTooltip(); attackNearby() end
+    else
+        tweenWait(Vector3.new(-13601,332,-7742), S.TweenSpeed or 170)  -- Forest Pirate spawn
+    end
+end
+bartiloFarm = function()
+    if not World.Sea2() then Travel.Sea2(); task.wait(2); return end
+    if Quest.Current == "" and (X._qAt or 0) + 5 < tick() then X._qAt = tick(); pcall(function() X.CF("StartQuest", "BartiloQuest", 1) end) end
+    local sp = findEnemy("Swan Pirate")
+    if sp and sp:FindFirstChild("HumanoidRootPart") then
+        tween(sp.HumanoidRootPart.Position + Vector3.new(0, 18, 6), S.TweenSpeed or 170)
+        if dist(sp.HumanoidRootPart) <= 80 then equipByTooltip(); attackNearby() end
+    else
+        tweenWait(Vector3.new(967,73,1181), S.TweenSpeed or 170)  -- Swan Pirate spawn
+    end
+end
+
+--==[ HAKI + ELITE HUNTER - into getgenv to free slots ]==--
+getgenv().xSern_checkHaki = function()
+    local ok, titles = pcall(function() return X.CF("getTitles") end)
+    if not ok or type(titles) ~= "table" then return {} end
+    local progress = {}
+    for _, t in titles do
+        if t.InternalName and t.InternalName:find("Haki") then
+            table.insert(progress, {name=t.Name, unlocked=t.Unlocked})
+        end
+    end
+    return progress
+end
+getgenv().xSern_getElitePoints = function()
+    local ok, p = pcall(function() return X.CF("EliteHunter", "Progress") end)
+    return ok and p or 0
+end
+getgenv().xSern_requestElite = function()
+    pcall(function() X.CF("EliteHunter") end)
+end
+
+--==[ DRAGON DOJO / DRAGON TALON BUYER ]==--
+
+-- UI data tables moved to getgenv namespace to free top-level locals (Luau cap=200)
+getgenv().xSern_MeleeBuyers = {
+    Godhuman      = {sea="Sea3", pos=Vector3.new(-13774, 333, -9879), remote="BuyGodhuman"},
+    ElectricClaw  = {sea="Sea3", pos=Vector3.new(-10371, 331, -10131), remote="BuyElectricClaw"},
+    DragonTalon   = {sea="Sea3", pos=Vector3.new(5661, 1210, 863), remote="BuyDragonTalon"},
+    SharkmanKarate= {sea="Sea2", pos=Vector3.new(-2602, 239, -10317), remote="BuySharkmanKarate"},
+    DeathStep     = {sea="Sea2", pos=Vector3.new(6356, 296, -6763), remote="BuyDeathStep"},
+    Superhuman    = {sea="Sea2", pos=Vector3.new(1379, 247, -5190), remote="BuySuperhuman"},
+    DragonClaw    = {sea="Sea2", pos=Vector3.new(702, 187, 653), remote=nil},
+    SanguineArt   = {sea="Sea3", pos=Vector3.new(-13774, 333, -9879), remote="BuySanguineArt"},
+}
+getgenv().xSern_RelicRemotes = {
+    CrowMark   = RS.Remotes:FindFirstChild("RelicCrowMark"),
+    Deadeye    = RS.Remotes:FindFirstChild("RelicDeadeye"),
+    Punish     = RS.Remotes:FindFirstChild("RelicPunish"),
+    Combo      = RS.Remotes:FindFirstChild("RelicCombo"),
+    OffhandSwap= RS.Remotes:FindFirstChild("RelicOffhandSwap"),
+}
+
+--==[ PROSPECTOR + SNOWMAN STACK - into getgenv to free top-level slots ]==--
+getgenv().xSern_autoProspector = function()
+    local pd = RS.Remotes:FindFirstChild("ProspectorDrillRemote")
+    if pd then pcall(function() X.FS(pd) end) end
+end
+getgenv().xSern_autoSnowmanStack = function()
+    local sm = RS.Remotes:FindFirstChild("SnowmanStackRemote")
+    if sm then pcall(function() X.FS(sm) end) end
+end
+
+--==[ TRIAL TELEPORTS (Sea3) - all 7 trials + temple of time ]==--
+getgenv().xSern_Trials = {}  -- v6.5: all previous trial coords were unverified/fabricated -> removed
+
+--==[ AUTO AWAKENING - fruit awakening via Awakener remote ]==--
+-- after each raid, open awakening screen and spend points on each skill
+-- skills unlock in order: Z, X, C, V, F
+getgenv().xSern_FruitSkills = {
+    ["Dark-Dark"]    = {"Dark Rocks", "Black Spiral", "Black Hole", "Dark Bomb", "Teleport"},
+    ["Dragon"]       = {"Dragon Breath", "Dragon Claw", "Fly", "Shock Wave", "Dragon Form"},
+    ["Dough"]        = {"Dough Rupture", "Dough Blizzard", "Dough Giant", "Dough Death", "Dough Awakening"},
+    ["Kitsune"]      = {"Tail Swipe", "Bite", "Fox Fire", "Spirit Realm", "Awakening"},
+    ["Leopard"]      = {"Pounce", "Dash", "Rage", "Transform", "Awakening"},
+    ["Magma"]        = {"Magma Fist", "Magma Fall", "Meteor", "Shower", "Magma Form"},
+    ["Light"]        = {"Light Kick", "Divine Light", "Light Form", "Light Ball", "Awakening"},
+    ["Rubber"]       = {"Gum Gum Rocket", "Pistol", "Bazooka", "Gatling", "Jet Gatling"},
+    ["Quake"]        = {"Quake Punch", "Shockwave", "Earthquake", "Tsunami", "Awakening"},
+    ["Buddha"]       = {"Buddha Punch", "Giant Form", "Palm", "Clap", "Awakening"},
+    ["Phoenix"]      = {"Phoenix Fist", "Flight", "Rebirth", "Blue Flame", "Awakening"},
+    ["Ice"]          = {"Ice Age", "Ice Skates", "Freeze", "Ice Dragon", "Awakening"},
+}
+
+--==[ FLUENT UI - WRAPPED IN IIFE FOR FRESH 200-REGISTER SCOPE ]==--
+;(function()
+-- SernUI: style C (dark flat, blue accent, text sidebar). Fluent-compatible API subset used by this script:
+-- CreateWindow / AddTab / AddToggle / AddSlider / AddDropdown / AddButton / AddParagraph / AddInput / Notify / Options.
+-- Insert toggles the window; a small X tab at the top centre of the screen toggles it too.
+local Fluent = (function()
+    local TS2 = game:GetService("TweenService")
+    local UIS2 = game:GetService("UserInputService")
+    local C = {
+        bg = Color3.fromRGB(20, 20, 20), panel = Color3.fromRGB(15, 15, 15), row = Color3.fromRGB(26, 26, 26),
+        line = Color3.fromRGB(42, 42, 42), box = Color3.fromRGB(28, 28, 28), text = Color3.fromRGB(230, 230, 230),
+        sub = Color3.fromRGB(189, 189, 189), muted = Color3.fromRGB(120, 120, 120), accent = Color3.fromRGB(76, 141, 255),
+    }
+    local FONT, FONT_B = Enum.Font.Gotham, Enum.Font.GothamBold
+    local function new(class, props, children)
+        local o = Instance.new(class)
+        for k, v in pairs(props or {}) do o[k] = v end
+        for _, ch in children or {} do ch.Parent = o end
+        return o
+    end
+    local function stroke(parent, color) return new("UIStroke", {Color = color or C.line, Thickness = 1, ApplyStrokeMode = Enum.ApplyStrokeMode.Border, Parent = parent}) end
+    local function label(text, size, color, font, props)
+        local l = new("TextLabel", {BackgroundTransparency = 1, Text = text or "", TextSize = size or 13, TextColor3 = color or C.sub,
+            Font = font or FONT, TextXAlignment = Enum.TextXAlignment.Left, Size = UDim2.new(1, 0, 0, 16)})
+        for k, v in pairs(props or {}) do l[k] = v end
+        return l
+    end
+
+    local Lib = {Options = {}, _conns = {}}
+    local guiParent = (gethui and gethui()) or game:GetService("CoreGui")
+
+    function Lib:Notify(cfg)
+        if not Lib._toasts then return end
+        local t = new("Frame", {BackgroundColor3 = C.bg, Size = UDim2.new(0, 260, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, Parent = Lib._toasts}, {
+            new("UIPadding", {PaddingTop = UDim.new(0, 8), PaddingBottom = UDim.new(0, 10), PaddingLeft = UDim.new(0, 10), PaddingRight = UDim.new(0, 10)}),
+            new("UIListLayout", {Padding = UDim.new(0, 3)}),
+        })
+        stroke(t)
+        new("Frame", {BackgroundColor3 = C.accent, BorderSizePixel = 0, Size = UDim2.new(1, 20, 0, 2), Position = UDim2.new(0, -10, 0, -8), Parent = t})
+        label(tostring(cfg.Title or ""), 13, C.text, FONT_B, {Parent = t})
+        label(tostring(cfg.Content or ""), 12, C.sub, FONT, {Parent = t, TextWrapped = true, AutomaticSize = Enum.AutomaticSize.Y, Size = UDim2.new(1, 0, 0, 0)})
+        task.delay(cfg.Duration or 4, function() if t.Parent then t:Destroy() end end)
+    end
+
+    function Lib:CreateWindow(cfg)
+        for _, old in (guiParent:GetChildren()) do if old.Name == "SernUI" then pcall(function() old:Destroy() end) end end
+        local gui = new("ScreenGui", {Name = "SernUI", ResetOnSpawn = false, ZIndexBehavior = Enum.ZIndexBehavior.Sibling, DisplayOrder = 999, IgnoreGuiInset = true})
+        pcall(function() gui.Parent = guiParent end)
+        if not gui.Parent then gui.Parent = game:GetService("Players").LocalPlayer:WaitForChild("PlayerGui") end
+        Lib._gui = gui
+        Lib._toasts = new("Frame", {BackgroundTransparency = 1, AnchorPoint = Vector2.new(1, 1), Position = UDim2.new(1, -16, 1, -16),
+            Size = UDim2.new(0, 260, 0, 400), Parent = gui}, {new("UIListLayout", {Padding = UDim.new(0, 8), VerticalAlignment = Enum.VerticalAlignment.Bottom})})
+
+        local main = new("Frame", {Name = "Main", BackgroundColor3 = C.bg, BorderSizePixel = 0, AnchorPoint = Vector2.new(0.5, 0.5),
+            Position = UDim2.new(0.5, 0, 0.5, 0), Size = UDim2.fromOffset(660, 480), Parent = gui})
+        stroke(main)
+        new("Frame", {BackgroundColor3 = C.accent, BorderSizePixel = 0, Size = UDim2.new(1, 0, 0, 2), Parent = main})
+        local side = new("ScrollingFrame", {BackgroundColor3 = C.bg, BorderSizePixel = 0, Position = UDim2.fromOffset(0, 2), Size = UDim2.new(0, 120, 1, -2),
+            ScrollBarThickness = 2, ScrollBarImageColor3 = C.line, CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y, Parent = main},
+            {new("UIListLayout", {SortOrder = Enum.SortOrder.LayoutOrder}), new("UIPadding", {PaddingTop = UDim.new(0, 6)})})
+        new("Frame", {BackgroundColor3 = C.line, BorderSizePixel = 0, Position = UDim2.new(0, 120, 0, 2), Size = UDim2.new(0, 1, 1, -2), Parent = main})
+        local head = label(cfg.Title or "xSerndev", 13, C.text, FONT_B, {Parent = side, Size = UDim2.new(1, 0, 0, 22), LayoutOrder = -2})
+        new("UIPadding", {PaddingLeft = UDim.new(0, 14), Parent = head})
+        local subt = label((tostring(cfg.SubTitle or ""):gsub("^|%s*", "")), 10, C.muted, FONT, {Parent = side, Size = UDim2.new(1, 0, 0, 18), LayoutOrder = -1, TextTruncate = Enum.TextTruncate.AtEnd})
+        new("UIPadding", {PaddingLeft = UDim.new(0, 14), Parent = subt})
+        local pages = new("Frame", {BackgroundTransparency = 1, Position = UDim2.fromOffset(121, 2), Size = UDim2.new(1, -121, 1, -2), Parent = main})
+
+        -- drag by the top 30 px of the content area or the sidebar header
+        do
+            local dragging, start, startPos
+            local grip = new("Frame", {BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, 40), Parent = main, ZIndex = 0})
+            grip.InputBegan:Connect(function(i)
+                if i.UserInputType == Enum.UserInputType.MouseButton1 then dragging, start, startPos = true, i.Position, main.Position end
+            end)
+            table.insert(Lib._conns, UIS2.InputChanged:Connect(function(i)
+                if dragging and i.UserInputType == Enum.UserInputType.MouseMovement then
+                    local d = i.Position - start
+                    main.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+                end
+            end))
+            table.insert(Lib._conns, UIS2.InputEnded:Connect(function(i)
+                if i.UserInputType == Enum.UserInputType.MouseButton1 then dragging = false end
+            end))
+        end
+
+        -- top-centre X tab: always there, toggles the window (highlighted while the menu is hidden)
+        local xtab = new("TextButton", {Name = "Toggle", AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0, 0), Size = UDim2.fromOffset(44, 26),
+            BackgroundColor3 = C.bg, BorderSizePixel = 0, Text = "✕", TextColor3 = C.accent, TextSize = 14, Font = FONT_B, AutoButtonColor = false, Parent = gui})
+        stroke(xtab)
+        local xline = new("Frame", {BackgroundColor3 = C.accent, BorderSizePixel = 0, Position = UDim2.new(0, 0, 1, -2), Size = UDim2.new(1, 0, 0, 2), Parent = xtab})
+        local Window = {Tabs = {}, _gui = gui}
+        local function setVisible(v)
+            main.Visible = v
+            xline.Visible = not v
+            xtab.TextColor3 = v and C.muted or C.accent
+        end
+        Window.Toggle = function() setVisible(not main.Visible) end
+        xtab.MouseButton1Click:Connect(Window.Toggle)
+        local key = cfg.MinimizeKey or Enum.KeyCode.Insert
+        table.insert(Lib._conns, UIS2.InputBegan:Connect(function(i, gp)
+            if i.KeyCode == key then Window.Toggle() end
+        end))
+        setVisible(true)
+
+        local current
+        local function selectTab(tab)
+            for _, t in Window.Tabs do
+                t._page.Visible = (t == tab)
+                t._btn.TextColor3 = (t == tab) and C.text or C.muted
+                t._btnFrame.BackgroundTransparency = (t == tab) and 0 or 1
+                t._bar.Visible = (t == tab)
+            end
+            current = tab
+        end
+
+        function Window:AddTab(tcfg)
+            local tab = {}
+            local btn = new("TextButton", {BackgroundColor3 = C.panel, BackgroundTransparency = 1, BorderSizePixel = 0, Size = UDim2.new(1, 0, 0, 28),
+                Text = "", AutoButtonColor = false, LayoutOrder = #Window.Tabs + 1, Parent = side})
+            local tl = label(tcfg.Title or "Tab", 12, C.muted, FONT, {Parent = btn, Size = UDim2.new(1, -14, 1, 0), Position = UDim2.fromOffset(14, 0)})
+            tab._bar = new("Frame", {BackgroundColor3 = C.accent, BorderSizePixel = 0, Size = UDim2.new(0, 2, 1, 0), Visible = false, Parent = btn})
+            tab._btn = tl
+            btn.BackgroundTransparency = 1
+            tab._btnFrame = btn
+            local page = new("ScrollingFrame", {BackgroundTransparency = 1, BorderSizePixel = 0, Size = UDim2.new(1, 0, 1, 0), ScrollBarThickness = 3,
+                ScrollBarImageColor3 = C.line, CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y, Visible = false, Parent = pages},
+                {new("UIListLayout", {Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder}),
+                 new("UIPadding", {PaddingTop = UDim.new(0, 12), PaddingBottom = UDim.new(0, 12), PaddingLeft = UDim.new(0, 14), PaddingRight = UDim.new(0, 14)})})
+            tab._page = page
+            local n = 0
+            local function row(h)
+                n += 1
+                return new("Frame", {BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, h or 24), LayoutOrder = n, Parent = page})
+            end
+            btn.MouseButton1Click:Connect(function()
+                selectTab(tab)
+                -- fake the button highlight like the design: active row darker
+                for _, t in Window.Tabs do t._btnFrame.BackgroundTransparency = (t == tab) and 0 or 1 end
+            end)
+
+            function tab:AddParagraph(p)
+                local f = row(0); f.AutomaticSize = Enum.AutomaticSize.Y
+                new("UIListLayout", {Padding = UDim.new(0, 2), Parent = f})
+                new("UIPadding", {PaddingTop = UDim.new(0, n > 1 and 8 or 0), Parent = f})
+                local t = label(p.Title or "", 12, C.text, FONT_B, {Parent = f, Name = "Title"})
+                new("Frame", {BackgroundColor3 = C.line, BorderSizePixel = 0, Size = UDim2.new(1, 0, 0, 1), Parent = f})
+                local c = label(p.Content or "", 11, C.muted, FONT, {Parent = f, Name = "Content", TextWrapped = true,
+                    AutomaticSize = Enum.AutomaticSize.Y, Size = UDim2.new(1, 0, 0, 0), Visible = (p.Content or "") ~= ""})
+                local o = {Instance = f}
+                function o:SetDesc(s) c.Text = s; c.Visible = s ~= "" end
+                function o:SetTitle(s) t.Text = s end
+                return o
+            end
+
+            function tab:AddButton(b)
+                local f = row(26)
+                local bt = new("TextButton", {BackgroundColor3 = C.box, BorderSizePixel = 0, Size = UDim2.new(1, 0, 1, 0), Text = "", AutoButtonColor = false, Parent = f})
+                stroke(bt)
+                label(b.Title or "Button", 12, C.sub, FONT, {Parent = bt, Size = UDim2.new(1, -16, 1, 0), Position = UDim2.fromOffset(8, 0)})
+                bt.MouseEnter:Connect(function() bt.BackgroundColor3 = C.row end)
+                bt.MouseLeave:Connect(function() bt.BackgroundColor3 = C.box end)
+                bt.MouseButton1Click:Connect(function() if b.Callback then task.spawn(b.Callback) end end)
+                return {Instance = f}
+            end
+
+            function tab:AddToggle(id, t)
+                local f = row(22)
+                local o = {Value = t.Default == true, Type = "Toggle"}
+                local hit = new("TextButton", {BackgroundTransparency = 1, Size = UDim2.new(1, 0, 1, 0), Text = "", Parent = f})
+                local bx = new("Frame", {BackgroundColor3 = C.box, BorderSizePixel = 0, AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 0, 0.5, 0), Size = UDim2.fromOffset(12, 12), Parent = f})
+                local bs = stroke(bx)
+                label(t.Title or id, 12, C.sub, FONT, {Parent = f, Size = UDim2.new(1, -22, 1, 0), Position = UDim2.fromOffset(22, 0), TextTruncate = Enum.TextTruncate.AtEnd})
+                local function paint()
+                    bx.BackgroundColor3 = o.Value and C.accent or C.box
+                    bs.Color = o.Value and C.accent or Color3.fromRGB(58, 58, 58)
+                end
+                function o:SetValue(v) o.Value = v == true; paint(); if o._cb then task.spawn(o._cb, o.Value) end end
+                function o:OnChanged(fn) o._cb = fn; task.spawn(fn, o.Value); return o end
+                hit.MouseButton1Click:Connect(function() o:SetValue(not o.Value) end)
+                paint()
+                Lib.Options[id] = o
+                return o
+            end
+
+            function tab:AddSlider(id, s)
+                local f = row(36)
+                local o = {Value = s.Default or s.Min or 0, Type = "Slider"}
+                local min, max, rnd = s.Min or 0, s.Max or 100, s.Rounding or 0
+                label(s.Title or id, 12, C.sub, FONT, {Parent = f, Size = UDim2.new(1, -60, 0, 16), TextTruncate = Enum.TextTruncate.AtEnd})
+                local val = label("", 11, C.muted, FONT, {Parent = f, Size = UDim2.new(0, 60, 0, 16), Position = UDim2.new(1, -60, 0, 0), TextXAlignment = Enum.TextXAlignment.Right})
+                local bar = new("TextButton", {BackgroundColor3 = C.box, BorderSizePixel = 0, Position = UDim2.fromOffset(0, 22), Size = UDim2.new(1, 0, 0, 8), Text = "", AutoButtonColor = false, Parent = f})
+                stroke(bar)
+                local fill = new("Frame", {BackgroundColor3 = C.accent, BorderSizePixel = 0, Size = UDim2.new(0, 0, 1, 0), Parent = bar})
+                local function paint()
+                    local a = (max > min) and (o.Value - min) / (max - min) or 0
+                    fill.Size = UDim2.new(math.clamp(a, 0, 1), 0, 1, 0)
+                    val.Text = tostring(o.Value)
+                end
+                local function snap(v)
+                    v = math.clamp(v, min, max)
+                    local m = 10 ^ rnd
+                    return math.floor(v * m + 0.5) / m
+                end
+                function o:SetValue(v) o.Value = snap(tonumber(v) or min); paint(); if o._cb then task.spawn(o._cb, o.Value) end end
+                function o:OnChanged(fn) o._cb = fn; task.spawn(fn, o.Value); return o end
+                local dragging = false
+                local function fromX(x) o:SetValue(min + (max - min) * math.clamp((x - bar.AbsolutePosition.X) / math.max(bar.AbsoluteSize.X, 1), 0, 1)) end
+                bar.InputBegan:Connect(function(i) if i.UserInputType == Enum.UserInputType.MouseButton1 then dragging = true; fromX(i.Position.X) end end)
+                table.insert(Lib._conns, UIS2.InputChanged:Connect(function(i) if dragging and i.UserInputType == Enum.UserInputType.MouseMovement then fromX(i.Position.X) end end))
+                table.insert(Lib._conns, UIS2.InputEnded:Connect(function(i) if i.UserInputType == Enum.UserInputType.MouseButton1 then dragging = false end end))
+                o.Value = snap(o.Value); paint()
+                Lib.Options[id] = o
+                return o
+            end
+
+            function tab:AddDropdown(id, d)
+                local f = row(24)
+                f.ZIndex = 2
+                local o = {Values = d.Values or {}, Value = d.Default, Type = "Dropdown"}
+                label(d.Title or id, 12, C.sub, FONT, {Parent = f, Size = UDim2.new(1, -170, 1, 0), TextTruncate = Enum.TextTruncate.AtEnd})
+                local btn = new("TextButton", {BackgroundColor3 = C.box, BorderSizePixel = 0, AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, 0, 0.5, 0),
+                    Size = UDim2.fromOffset(160, 20), Text = "", AutoButtonColor = false, Parent = f})
+                stroke(btn)
+                local cur = label("", 11, C.text, FONT, {Parent = btn, Size = UDim2.new(1, -24, 1, 0), Position = UDim2.fromOffset(6, 0), TextTruncate = Enum.TextTruncate.AtEnd})
+                label("▾", 11, C.muted, FONT, {Parent = btn, Size = UDim2.new(0, 14, 1, 0), Position = UDim2.new(1, -16, 0, 0)})
+                local list
+                local function close() if list then list:Destroy(); list = nil end end
+                local function paint() cur.Text = o.Value ~= nil and tostring(o.Value) or "—" end
+                function o:SetValue(v) o.Value = v; paint(); close(); if o._cb then task.spawn(o._cb, v) end end
+                function o:SetValues(vs) o.Values = vs or {}; close() end
+                function o:OnChanged(fn) o._cb = fn; task.spawn(fn, o.Value); return o end
+                btn.MouseButton1Click:Connect(function()
+                    if list then close(); return end
+                    local h = math.min(#o.Values, 7) * 20
+                    list = new("ScrollingFrame", {BackgroundColor3 = C.panel, BorderSizePixel = 0, ZIndex = 50,
+                        Position = UDim2.fromOffset(btn.AbsolutePosition.X, btn.AbsolutePosition.Y + 22 + (gui.IgnoreGuiInset and 0 or 0)),
+                        Size = UDim2.fromOffset(160, h), CanvasSize = UDim2.fromOffset(0, #o.Values * 20), ScrollBarThickness = 3, ScrollBarImageColor3 = C.line, Parent = gui},
+                        {new("UIListLayout", {})})
+                    stroke(list)
+                    for _, v in o.Values do
+                        local it = new("TextButton", {BackgroundColor3 = C.panel, BorderSizePixel = 0, Size = UDim2.new(1, 0, 0, 20), Text = "", ZIndex = 51, AutoButtonColor = false, Parent = list})
+                        label(tostring(v), 11, v == o.Value and C.accent or C.sub, FONT, {Parent = it, ZIndex = 52, Size = UDim2.new(1, -12, 1, 0), Position = UDim2.fromOffset(6, 0), TextTruncate = Enum.TextTruncate.AtEnd})
+                        it.MouseEnter:Connect(function() it.BackgroundColor3 = C.row end)
+                        it.MouseLeave:Connect(function() it.BackgroundColor3 = C.panel end)
+                        it.MouseButton1Click:Connect(function() o:SetValue(v) end)
+                    end
+                end)
+                page:GetPropertyChangedSignal("CanvasPosition"):Connect(close)
+                main:GetPropertyChangedSignal("Visible"):Connect(close)
+                paint()
+                Lib.Options[id] = o
+                return o
+            end
+
+            function tab:AddInput(id, i)
+                local f = row(42)
+                local o = {Value = i.Default or "", Type = "Input"}
+                label(i.Title or id, 12, C.sub, FONT, {Parent = f})
+                local tb = new("TextBox", {BackgroundColor3 = C.box, BorderSizePixel = 0, Position = UDim2.fromOffset(0, 18), Size = UDim2.new(1, 0, 0, 22),
+                    Text = o.Value, PlaceholderText = i.Placeholder or "", PlaceholderColor3 = C.muted, TextColor3 = C.text, TextSize = 11, Font = FONT,
+                    TextXAlignment = Enum.TextXAlignment.Left, ClearTextOnFocus = false, Parent = f})
+                stroke(tb)
+                new("UIPadding", {PaddingLeft = UDim.new(0, 6), Parent = tb})
+                function o:SetValue(v) o.Value = tostring(v or ""); tb.Text = o.Value; if o._cb then task.spawn(o._cb, o.Value) end end
+                function o:OnChanged(fn) o._cb = fn; task.spawn(fn, o.Value); return o end
+                tb.FocusLost:Connect(function() o:SetValue(tb.Text) end)
+                Lib.Options[id] = o
+                return o
+            end
+
+            table.insert(Window.Tabs, tab)
+            if #Window.Tabs == 1 then selectTab(tab); btn.BackgroundTransparency = 0 end
+            return tab
+        end
+
+        function Window:SelectTab(i)
+            local t = Window.Tabs[i]
+            if t then selectTab(t); for _, x in Window.Tabs do x._btnFrame.BackgroundTransparency = (x == t) and 0 or 1 end end
+        end
+        function Window:Destroy()
+            for _, c in Lib._conns do pcall(function() c:Disconnect() end) end
+            Lib._conns = {}
+            pcall(function() gui:Destroy() end)
+        end
+        return Window
+    end
+    return Lib
+end)()
+X.Fluent = Fluent
+
+local Window = Fluent:CreateWindow({Title="xSerndev", SubTitle="| Blox Fruits | v6.5 U31", TabWidth=160, MinimizeKey=Enum.KeyCode.Insert})
+local Tabs = {
+    Main      = Window:AddTab({Title="Main", Icon="home"}),
+    Combat    = Window:AddTab({Title="Combat", Icon="swords"}),
+    Farm      = Window:AddTab({Title="Farm", Icon="trending-up"}),
+    Mastery   = Window:AddTab({Title="Mastery", Icon="target"}),
+    Bosses    = Window:AddTab({Title="Bosses", Icon="skull"}),
+    Sea       = Window:AddTab({Title="Sea Events", Icon="waves"}),
+    HighLevel = Window:AddTab({Title="High Level", Icon="crown"}),
+    Raids     = Window:AddTab({Title="Raids", Icon="flame"}),
+    Lairs     = Window:AddTab({Title="Lairs (U31)", Icon="castle"}),
+    Christmas = Window:AddTab({Title="Christmas", Icon="gift"}),
+    Fruits    = Window:AddTab({Title="Fruits", Icon="apple"}),
+    Melee     = Window:AddTab({Title="Fighting Style", Icon="hand"}),
+    Race      = Window:AddTab({Title="Race", Icon="zap"}),
+    Haki      = Window:AddTab({Title="Rainbow Haki", Icon="award"}),
+    Elite     = Window:AddTab({Title="Elite Hunter", Icon="crosshair"}),
+    Trials    = Window:AddTab({Title="Trials", Icon="mountain"}),
+    Event     = Window:AddTab({Title="Events", Icon="star"}),
+    ESP       = Window:AddTab({Title="ESP", Icon="eye"}),
+    Teleport  = Window:AddTab({Title="Teleport", Icon="map-pin"}),
+    Tuning    = Window:AddTab({Title="Tuning", Icon="sliders"}),
+    Webhook   = Window:AddTab({Title="Webhook", Icon="bell"}),
+    Debug     = Window:AddTab({Title="Debug", Icon="terminal"}),
+    Settings  = Window:AddTab({Title="Settings", Icon="cog"}),
+}
+
+for _, tab in pairs(Tabs) do
+    local orig = tab.AddButton
+    tab.AddButton = function(self, cfg)
+        if type(cfg) == "table" and type(cfg.Callback) == "function" then
+            local cb = cfg.Callback
+            cfg.Callback = function(...) X._manualUntil = tick() + 15; return cb(...) end
+        end
+        return orig(self, cfg)
+    end
+end
+----[ MAIN ]----
+Tabs.Main:AddParagraph({Title="xSerndev v6.1", Content="lv" .. LP.Data.Level.Value .. " | " .. LP.Data.Race.Value .. " | " .. World.Current()})
+Tabs.Main:AddToggle("MasterToggle",{Title="Master Toggle", Default=true}):OnChanged(function(v) F.MasterToggle=v; dbg("main","master="..tostring(v), true) end); F.MasterToggle=true
+Tabs.Main:AddToggle("AntiAFK",{Title="Anti-AFK (silent)", Default=false}):OnChanged(function(v) F.AntiAFK=v; if v then U.enableAntiAFK() else U.disableAntiAFK() end end)
+Tabs.Main:AddToggle("AutoDodge",{Title="Auto Dodge", Default=false}):OnChanged(function(v) F.AutoDodge=v end)
+Tabs.Main:AddToggle("AutoStats",{Title="Auto Stats (1x per second)", Default=false}):OnChanged(function(v) F.AutoStats=v end)
+Tabs.Main:AddToggle("AutoBuyHaki",{Title="Auto Buy Haki (every 30s, unverified tags)", Default=false}):OnChanged(function(v) F.AutoBuyHaki=v end)
+Tabs.Main:AddDropdown("StatPriority",{Title="Stat Priority", Values={"Melee","Sword","Gun","Fruit","Balanced"}, Default="Melee", Multi=false}):OnChanged(function(v) F.StatPriority=v end); F.StatPriority="Melee"
+Tabs.Main:AddToggle("AutoSecretLevels",{Title="Secret Levels notice (claim flow unverified)", Default=false}):OnChanged(function(v) F.AutoSecretLevels=v end)
+Tabs.Main:AddButton({Title="Redeem All Codes", Callback=redeem})
+Tabs.Main:AddButton({Title="Rejoin", Callback=U.rejoin})
+Tabs.Main:AddButton({Title="Server Hop (low)", Callback=function() U.hopLow(5) end})
+Tabs.Main:AddButton({Title="Release Movement (unstick)", Callback=function()
+    stopTween()
+    local c, r = getChar()
+    if r then for _, d in r:GetChildren() do
+        if d:IsA("BodyVelocity") or d:IsA("BodyPosition") or d:IsA("BodyGyro") or d:IsA("LinearVelocity") or d:IsA("AlignPosition") then d:Destroy() end
+    end end
+    if c then for _, d in c:GetDescendants() do
+        if d:IsA("BasePart") and (d.Name == "HumanoidRootPart" or d.Name:find("Torso")) then d.CanCollide = true end
+    end end
+end})
+
+----[ COMBAT ]----
+Tabs.Combat:AddToggle("KillAura",{Title="Kill Aura", Default=false}):OnChanged(function(v) F.KillAura=v end)
+Tabs.Combat:AddSlider("KARange",{Title="Kill Aura Range", Default=80, Min=20, Max=400, Rounding=0}):OnChanged(function(v) S.KillAuraRange=v end); S.KillAuraRange=80
+Tabs.Combat:AddButton({Title="Buy All Haki", Callback=buyHaki})
+
+-- SLOW PUNCH = kill aura with configurable delay (1-50ms)
+Tabs.Combat:AddToggle("SlowPunch",{Title="Slow Punch (kill aura w/ delay)", Default=false}):OnChanged(function(v) F.SlowPunch=v end)
+Tabs.Combat:AddSlider("SlowPunchRange",{Title="Slow Punch Range (studs)", Default=50, Min=10, Max=500, Rounding=0}):OnChanged(function(v) S.SlowPunchRange=v end); S.SlowPunchRange=50
+Tabs.Combat:AddSlider("SlowPunchDelay",{Title="Slow Punch Delay (ms)", Default=25, Min=1, Max=50, Rounding=0}):OnChanged(function(v) S.SlowPunchDelay=v end); S.SlowPunchDelay=25
+-- Slow Punch loop — nearest enemy IN RANGE → hover above → punch with ms delay
+-- Uses same registerHit as Kill Aura (proven anti-cheat bypass)
+trackThread(task.spawn(function()
+    local function nearestEnemyInRange(range)
+        local best, bd
+        for _, v in safeEnemies() do
+            local hrp = v:FindFirstChild("HumanoidRootPart")
+            local hum = v:FindFirstChild("Humanoid")
+            if hrp and hum and hum.Health > 0 then
+                local d = dist(hrp)
+                if d <= range and (not bd or d < bd) then
+                    best, bd = v, d
+                end
+            end
+        end
+        return best
+    end
+    while not X.Killed do
+        if F.SlowPunch and alive() then
+            local range = S.SlowPunchRange or 50
+            local target = nearestEnemyInRange(range)
+            if target then
+                local thrp = target.HumanoidRootPart
+                local _, r, h = getChar()
+                if r and h and h.Health > 0 then
+                    -- hover 5s above target, facing them
+                    pcall(function()
+                        local hoverPos = thrp.Position + Vector3.new(0, 5, 0)
+                        r.CFrame = CFrame.lookAt(hoverPos, thrp.Position)
+                        r.AssemblyLinearVelocity = Vector3.zero
+                    end)
+                    -- punch
+                    attackNearby(range, true)
+                end
+                -- ms delay between punches
+                task.wait((S.SlowPunchDelay or 25) / 1000)
+            else
+                -- no enemy in range, light scan
+                task.wait(0.15)
+            end
+        else
+            task.wait(0.25)
+        end
+    end
+end))
+
+-- TWEEN TO PLAYER — dropdown + refresh
+local Players = game:GetService("Players")
+local function getServerPlayerNames()
+    local names = {}
+    for _, p in Players:GetPlayers() do
+        if p ~= LP then table.insert(names, p.Name) end
+    end
+    if #names == 0 then table.insert(names, "(no players)") end
+    return names
+end
+local tweenPlayerDD = Tabs.Combat:AddDropdown("TweenPlayerTarget",{Title="Player to tween", Values=getServerPlayerNames(), Default=getServerPlayerNames()[1], Multi=false}):OnChanged(function(v) F.TweenPlayerTarget=v end)
+Tabs.Combat:AddButton({Title="Refresh Player List", Callback=function()
+    local vals = getServerPlayerNames()
+    pcall(function() tweenPlayerDD:SetValues(vals) end)
+    Fluent:Notify({Title="Players", Content=#vals .. " players in server", Duration=3})
+end})
+Tabs.Combat:AddButton({Title="Tween to Player", Callback=function()
+    local name = F.TweenPlayerTarget
+    if not name or name == "(no players)" then
+        Fluent:Notify({Title="Tween", Content="no player selected", Duration=3}); return
+    end
+    local p = Players:FindFirstChild(name)
+    if not p or not p.Character or not p.Character:FindFirstChild("HumanoidRootPart") then
+        Fluent:Notify({Title="Tween", Content="player not in workspace", Duration=3}); return
+    end
+    local pos = p.Character.HumanoidRootPart.Position
+    dbg("tween","tween to " .. name .. " @ " .. math.floor(pos.X) .. "," .. math.floor(pos.Z), true)
+    tween(pos + Vector3.new(0, 3, 3), S.TweenSpeed or 170)
+end})
+
+----[ FLY - WASD + Space/Shift, camera-relative, server-safe ]----
+-- BodyVelocity + BodyGyro approach: moves char physically so server accepts
+-- speed cap 250 studs/sec to stay under anti-cheat teleport detection
+S.FlySpeed = 60
+local flyState = {bv=nil, bg=nil, conn=nil, inputConn1=nil, inputConn2=nil, keys={W=false,A=false,S=false,D=false,Space=false,LeftShift=false}}
+local function startFly()
+    if flyState.bv then return end
+    local char, r, h = getChar()
+    if not r or not h then return end
+    -- clean any old flight objects
+    for _, d in r:GetChildren() do
+        if d.Name == "xSernFly_BV" or d.Name == "xSernFly_BG" then d:Destroy() end
+    end
+    -- disable death from falling + platform stand off
+    pcall(function() h:SetStateEnabled(Enum.HumanoidStateType.FallingDown, false) end)
+    pcall(function() h:SetStateEnabled(Enum.HumanoidStateType.Freefall, false) end)
+    pcall(function() h:SetStateEnabled(Enum.HumanoidStateType.Landed, false) end)
+    pcall(function() h.PlatformStand = false end)
+
+    local bv = Instance.new("BodyVelocity")
+    bv.Name = "xSernFly_BV"
+    bv.MaxForce = Vector3.new(1e9, 1e9, 1e9)
+    bv.Velocity = Vector3.zero
+    bv.Parent = r
+    local bg = Instance.new("BodyGyro")
+    bg.Name = "xSernFly_BG"
+    bg.MaxTorque = Vector3.new(1e9, 1e9, 1e9)
+    bg.P = 1e5
+    bg.D = 500
+    bg.CFrame = workspace.CurrentCamera.CFrame
+    bg.Parent = r
+    flyState.bv = bv
+    flyState.bg = bg
+
+    -- key listeners
+    flyState.inputConn1 = UIS.InputBegan:Connect(function(input, gp)
+        if gp then return end
+        local k = input.KeyCode
+        if k == Enum.KeyCode.W then flyState.keys.W = true end
+        if k == Enum.KeyCode.A then flyState.keys.A = true end
+        if k == Enum.KeyCode.S then flyState.keys.S = true end
+        if k == Enum.KeyCode.D then flyState.keys.D = true end
+        if k == Enum.KeyCode.Space then flyState.keys.Space = true end
+        if k == Enum.KeyCode.LeftShift then flyState.keys.LeftShift = true end
+    end)
+    flyState.inputConn2 = UIS.InputEnded:Connect(function(input)
+        local k = input.KeyCode
+        if k == Enum.KeyCode.W then flyState.keys.W = false end
+        if k == Enum.KeyCode.A then flyState.keys.A = false end
+        if k == Enum.KeyCode.S then flyState.keys.S = false end
+        if k == Enum.KeyCode.D then flyState.keys.D = false end
+        if k == Enum.KeyCode.Space then flyState.keys.Space = false end
+        if k == Enum.KeyCode.LeftShift then flyState.keys.LeftShift = false end
+    end)
+    trackConn(flyState.inputConn1); trackConn(flyState.inputConn2)
+
+    -- render loop: compute camera-relative velocity
+    flyState.conn = RunService.RenderStepped:Connect(function()
+        if not flyState.bv or not flyState.bv.Parent then return end
+        local cam = workspace.CurrentCamera
+        if not cam then return end
+        local look = cam.CFrame.LookVector
+        local right = cam.CFrame.RightVector
+        local up = Vector3.new(0, 1, 0)
+        local v = Vector3.zero
+        if flyState.keys.W then v = v + look end
+        if flyState.keys.S then v = v - look end
+        if flyState.keys.A then v = v - right end
+        if flyState.keys.D then v = v + right end
+        if flyState.keys.Space then v = v + up end
+        if flyState.keys.LeftShift then v = v - up end
+        if v.Magnitude > 0 then v = v.Unit * (S.FlySpeed or 60) end
+        flyState.bv.Velocity = v
+        flyState.bg.CFrame = cam.CFrame
+    end)
+    trackConn(flyState.conn)
+    dbg("fly","ENABLED speed=" .. (S.FlySpeed or 60), true)
+end
+local function stopFly()
+    if flyState.conn then pcall(function() flyState.conn:Disconnect() end); flyState.conn=nil end
+    if flyState.inputConn1 then pcall(function() flyState.inputConn1:Disconnect() end); flyState.inputConn1=nil end
+    if flyState.inputConn2 then pcall(function() flyState.inputConn2:Disconnect() end); flyState.inputConn2=nil end
+    if flyState.bv then pcall(function() flyState.bv:Destroy() end); flyState.bv=nil end
+    if flyState.bg then pcall(function() flyState.bg:Destroy() end); flyState.bg=nil end
+    for k in pairs(flyState.keys) do flyState.keys[k] = false end
+    -- restore humanoid states
+    local _, _, h = getChar()
+    if h then
+        pcall(function() h:SetStateEnabled(Enum.HumanoidStateType.FallingDown, true) end)
+        pcall(function() h:SetStateEnabled(Enum.HumanoidStateType.Freefall, true) end)
+        pcall(function() h:SetStateEnabled(Enum.HumanoidStateType.Landed, true) end)
+    end
+    dbg("fly","disabled", true)
+end
+-- re-start fly on respawn if toggle still on
+trackConn(LP.CharacterAdded:Connect(function()
+    if F.Fly then
+        task.wait(1.5)  -- wait for char to load
+        startFly()
+    end
+end))
+
+Tabs.Combat:AddToggle("Fly",{Title="Fly (WASD + Space up + LeftShift down)", Default=false}):OnChanged(function(v)
+    F.Fly = v
+    if v then startFly() else stopFly() end
+end)
+Tabs.Combat:AddSlider("FlySpeed",{Title="Fly Speed (studs/sec, 250+ risky)", Default=60, Min=20, Max=500, Rounding=0}):OnChanged(function(v) S.FlySpeed=v end)
+
+-- PLAYER NOCLIP — walk through all parts
+-- Heartbeat loop sets CanCollide=false on all character BaseParts. Also handles char respawn.
+getgenv().xSern_playerNoclip = (function()
+    local conn, respawnConn
+    local function apply(c)
+        if not c then return end
+        for _, p in c:GetDescendants() do
+            if p:IsA("BasePart") and p.CanCollide then
+                pcall(function() p.CanCollide = false end)
+            end
+        end
+    end
+    return {
+        start = function()
+            if conn then return end
+            conn = game:GetService("RunService").Stepped:Connect(function()
+                if not F.PlayerNoclip then return end
+                apply(LP.Character)
+            end)
+            respawnConn = LP.CharacterAdded:Connect(function(c)
+                task.wait(0.5)
+                apply(c)
+            end)
+        end,
+        stop = function()
+            if conn then pcall(function() conn:Disconnect() end); conn = nil end
+            if respawnConn then pcall(function() respawnConn:Disconnect() end); respawnConn = nil end
+            -- restore collision (approximate - only HRP/Head stay non-collide in Roblox default)
+            local c = LP.Character
+            if c then
+                for _, p in c:GetDescendants() do
+                    if p:IsA("BasePart") and p.Name ~= "HumanoidRootPart" then
+                        pcall(function() p.CanCollide = true end)
+                    end
+                end
+            end
+        end,
+    }
+end)()
+Tabs.Combat:AddToggle("PlayerNoclip",{Title="Player Noclip (walk through walls)", Default=false}):OnChanged(function(v)
+    F.PlayerNoclip = v
+    if v then getgenv().xSern_playerNoclip.start(); dbg("pnoclip","ENABLED",true)
+    else getgenv().xSern_playerNoclip.stop(); dbg("pnoclip","disabled",true) end
+end)
+
+----[ FARM ]----
+Tabs.Farm:AddToggle("AutoFarmLevel",{Title="Auto Farm (uses GetBestQuestNPC)", Default=false}):OnChanged(function(v)
+    F.AutoFarmLevel=v
+    if v then F.AutoFarmMaterial=false F.AutoBoss=false F.AutoSeaEvent=false F.Raid_Dark=false F.AutoChristmas=false end
+end)
+Tabs.Farm:AddSlider("FarmRadius",{Title="Nearest-mob Radius", Default=2000, Min=500, Max=6000, Rounding=0}):OnChanged(function(v) F.FarmRadius=v end); F.FarmRadius=2000
+Tabs.Farm:AddDropdown("MaterialTarget",{Title="Material", Values={"Leather","Fish Tail","Conjured Cocoa","Dragon Scale","Gunpowder","Mini Tusk","Bones","Magma Ore","Ectoplasm","Mystic Droplet","Radioactive Material","Vampire Fang","Angel Wings","Candy Cane"}, Default="Dragon Scale", Multi=false}):OnChanged(function(v) F.MaterialTarget=v end); F.MaterialTarget="Dragon Scale"
+Tabs.Farm:AddToggle("AutoFarmMaterial",{Title="Auto Farm Material", Default=false}):OnChanged(function(v)
+    F.AutoFarmMaterial=v
+    if v then F.AutoFarmLevel=false F.AutoBoss=false F.AutoSeaEvent=false F.Raid_Dark=false F.AutoChristmas=false F.CitizenFarm=false F.BartiloFarm=false end
+end)
+Tabs.Farm:AddParagraph({Title="MEGA XP QUESTS", Content="Citizen (Sea 3, Forest Pirates) and Bartilo (Sea 2, Swan Pirates) quests. Rewards not verified."})
+Tabs.Farm:AddToggle("CitizenFarm",{Title="Auto Citizen Quest (250M XP)", Default=false}):OnChanged(function(v)
+    F.CitizenFarm=v
+    if v then F.AutoFarmLevel=false F.AutoFarmMaterial=false F.AutoBoss=false F.AutoSeaEvent=false F.Raid_Dark=false F.AutoChristmas=false F.BartiloFarm=false end
+end)
+Tabs.Farm:AddToggle("BartiloFarm",{Title="Auto Bartilo Quest (35M XP)", Default=false}):OnChanged(function(v)
+    F.BartiloFarm=v
+    if v then F.AutoFarmLevel=false F.AutoFarmMaterial=false F.AutoBoss=false F.AutoSeaEvent=false F.Raid_Dark=false F.AutoChristmas=false F.CitizenFarm=false end
+end)
+
+----[ MASTERY ]----
+local function masteryMobValues()
+    local vals = {"Auto (per weapon)"}
+    for _, e in (getgenv().xSern_spawnList()) do table.insert(vals, ("%s [Lv. %d]"):format(e.name, e.lv)) end
+    return vals
+end
+local masteryMobDD = Tabs.Mastery:AddDropdown("MasteryMob",{Title="Mob to farm (current sea)", Values=masteryMobValues(), Default="Auto (per weapon)", Multi=false}):OnChanged(function(v) F.MasteryMob=v end); F.MasteryMob="Auto (per weapon)"
+Tabs.Mastery:AddButton({Title="Refresh mob list (after changing sea)", Callback=function()
+    local vals = masteryMobValues()
+    masteryMobDD:SetValues(vals)
+    Fluent:Notify({Title="Mastery", Content=(#vals - 1) .. " mobs found in " .. World.Current(), Duration=4})
+end})
+Tabs.Mastery:AddDropdown("MasteryWeapon",{Title="Weapon to grind", Values={"Melee","Sword","Gun","Fruit"}, Default="Melee", Multi=false}):OnChanged(function(v) F.MasteryWeapon=v end); F.MasteryWeapon="Melee"
+Tabs.Mastery:AddToggle("AutoMastery",{Title="Auto Mastery Farm", Default=false}):OnChanged(function(v)
+    F.AutoMastery=v
+    if v then F.AutoFarmLevel=false F.AutoFarmMaterial=false F.AutoBoss=false F.AutoSeaEvent=false F.Raid_Dark=false F.AutoChristmas=false F.CitizenFarm=false F.BartiloFarm=false end
+end)
+Tabs.Mastery:AddButton({Title="TP to Current Mastery Mob", Callback=function()
+    local sea = World.Current()
+    local mob = MasteryMobs[F.MasteryWeapon or "Melee"] and MasteryMobs[F.MasteryWeapon or "Melee"][sea]
+    local MP = getgenv().xSern_MasteryPos
+    if mob and MP[mob] then tween(MP[mob], S.TweenSpeed or 170) end
+end})
+
+----[ BOSSES ]----
+local bossDropdown
+local function refreshBossList()
+    if bossDropdown then
+        local list = bossList(World.Current())
+        bossDropdown:SetValues(list)
+        if list[1] then bossDropdown:SetValue(list[1]); F.BossTarget = list[1] end
+    end
+end
+Tabs.Bosses:AddParagraph({Title="Current Sea: "..World.Current(), Content="list filtered by current sea. switch sea → Refresh."})
+bossDropdown = Tabs.Bosses:AddDropdown("BossTarget",{Title="Boss (sea-filtered)", Values=bossList(), Default=bossList()[1], Multi=false})
+bossDropdown:OnChanged(function(v) F.BossTarget=v end); F.BossTarget=bossList()[1]
+Tabs.Bosses:AddButton({Title="Refresh Boss List", Callback=refreshBossList})
+Tabs.Bosses:AddToggle("AutoBoss",{Title="Auto Boss Farm", Default=false}):OnChanged(function(v)
+    F.AutoBoss=v
+    if v then F.AutoFarmLevel=false F.AutoFarmMaterial=false F.AutoSeaEvent=false F.Raid_Dark=false F.AutoChristmas=false end
+end)
+Tabs.Bosses:AddButton({Title="TP to Boss", Callback=function()
+    local sea = World.Current()
+    local realName = (F.BossTarget or ""):gsub(" %(elite%)$", "")
+    local p = Bosses[sea] and Bosses[sea][realName]
+    if p then tweenWait(p, S.TweenSpeed or 280) else Fluent:Notify({Title="xSerndev", Content="no fixed spawn", Duration=3}) end
+end})
+
+----[ SEA EVENTS ]----
+Tabs.Sea:AddToggle("SeaEvt_Beast1",{Title="Sea Beast I (low tier)", Default=false}):OnChanged(function(v) F.SeaEvt_Beast1=v end); F.SeaEvt_Beast1=true
+Tabs.Sea:AddToggle("SeaEvt_Beast2",{Title="Sea Beast II (mid tier)", Default=false}):OnChanged(function(v) F.SeaEvt_Beast2=v end); F.SeaEvt_Beast2=true
+Tabs.Sea:AddToggle("SeaEvt_Beast3",{Title="Sea Beast III (high tier)", Default=false}):OnChanged(function(v) F.SeaEvt_Beast3=v end); F.SeaEvt_Beast3=true
+Tabs.Sea:AddToggle("SeaEvt_Terror",{Title="Terror Shark", Default=false}):OnChanged(function(v) F.SeaEvt_Terror=v end)
+Tabs.Sea:AddToggle("SeaEvt_Ghost",{Title="Ghost / Haunted Ship (Ship Raid crew)", Default=false}):OnChanged(function(v) F.SeaEvt_Ghost=v end)
+Tabs.Sea:AddToggle("SeaEvt_Shark",{Title="Sharks", Default=false}):OnChanged(function(v) F.SeaEvt_Shark=v end)
+Tabs.Sea:AddToggle("SeaEvt_Piranha",{Title="Piranhas", Default=false}):OnChanged(function(v) F.SeaEvt_Piranha=v end)
+Tabs.Sea:AddDropdown("SeaWeapon",{Title="Sea fight weapon (All = skills of all 4)", Values={"All","Melee","Blox Fruit","Sword","Gun"}, Default="All", Multi=false}):OnChanged(function(v) F.SeaWeapon=v end); F.SeaWeapon="All"
+Tabs.Sea:AddDropdown("SeaM1Weapon",{Title="M1 weapon in All mode", Values={"Melee","Sword"}, Default="Melee", Multi=false}):OnChanged(function(v) F.SeaM1Weapon=v end); F.SeaM1Weapon="Melee"
+Tabs.Sea:AddToggle("SeaUseSkills",{Title="Use skills Z/X/C/V/F at sea", Default=true}):OnChanged(function(v) F.SeaUseSkills=v end); F.SeaUseSkills=true
+Tabs.Sea:AddSlider("SeaHoverHeight",{Title="Hover height above sea target", Default=14, Min=4, Max=60, Rounding=0}):OnChanged(function(v) S.SeaHoverHeight=v end); S.SeaHoverHeight=14
+-- removed: PatrolRadius + BoatSitDelay sliders (auto now, sea level handles radius)
+Tabs.Sea:AddToggle("BoatHPReset",{Title="Reset boat if HP low", Default=false}):OnChanged(function(v) F.BoatHPReset=v end)
+Tabs.Sea:AddSlider("BoatHPThreshold",{Title="Boat HP Reset Threshold %", Default=25, Min=5, Max=75, Rounding=0}):OnChanged(function(v) F.BoatHPThreshold=v end); F.BoatHPThreshold=25
+Tabs.Sea:AddDropdown("BoatType",{Title="Boat Type", Values={"Dinghy","Miracle","Sentinel","Sloop","Brigade","Grand Brigade","Guardian","Beast Hunter","Pirate Brigade","Marine Brigade"}, Default="Guardian", Multi=false}):OnChanged(function(v) F.BoatType=v end); F.BoatType="Guardian"
+Tabs.Sea:AddButton({Title="Scan Available Boats", Callback=function()
+    local avail = scanAvailableBoats()
+    local names = {}
+    for _, b in avail do table.insert(names, b.name .. (b.free and " [FREE]" or " [$" .. (b.price or "?") .. "]")) end
+    local msg = #names > 0 and table.concat(names, " | ") or "no shop GUI open - go to boat dealer first"
+    dbg("sea", msg, true)
+    Fluent:Notify({Title="Available Boats", Content=msg, Duration=8})
+end})
+-- Movement mode: wasd = legit drive (events spawn), tween_debug = old CFrame hack (events DO NOT spawn)
+Tabs.Sea:AddToggle("BoatNoclip",{Title="Boat Noclip (EXPERIMENTAL — can drop you through deck)", Default=false}):OnChanged(function(v)
+    F.BoatNoclip=v
+    if v then startBoatBoost() end  -- the same loop handles noclip
+end); F.BoatNoclip=false
+-- start the loop immediately if noclip is on by default
+startBoatBoost()  -- installs Input hook (needed for WASD auto-steer); noclip only if toggled
+Tabs.Sea:AddDropdown("SeaLevel",{Title="Sea Level (1=safe shore, 6=Leviathan zone)", Values={"1","2","3","4","5","6"}, Default="3", Multi=false}):OnChanged(function(v)
+    F.SeaLevel=tonumber(v)
+    -- reset phase so new level starts from phase 1 (straight east to new ring)
+    X._reachedRing = false
+    X._ringIdx = 0
+end); F.SeaLevel=3
+-- Sail duration slider removed - tween/sail auto-calculate based on distance (80 studs/s)
+-- Central cleanup when any sail mode turns OFF
+-- Stops WASD auto-sail + char tween + releases anchor + resets state
+local function stopAllSailMode()
+    -- STOP WASD auto-sail: release all held keys
+    BoatHack.sailTarget = nil
+    BoatHack.autoSteer = false
+    if getgenv().xSern_WASDMacro then
+        getgenv().xSern_WASDMacro.clearTarget()
+    end
+    -- cancel any active TweenService tween on character
+    stopTween()
+    stopSitLock()
+    stopGodMode()
+    releaseAllKeys()
+    -- release boat anchor (legacy tween mode may have anchored)
+    if X._boatAnchoredByUs then
+        releaseBoatAnchor()
+    end
+    -- cancel any character fly BV/BG from autosail char fly
+    local c = LP.Character
+    if c then
+        local r = c:FindFirstChild("HumanoidRootPart")
+        if r then
+            for _, d in r:GetChildren() do
+                if d.Name == "xSernFly_BV" or d.Name == "xSernFly_BG" then
+                    pcall(function() d:Destroy() end)
+                end
+            end
+        end
+    end
+    -- reset per-task indices
+    X._ringIdx = 0
+    X._leviPatrolIdx = 0
+    X._frozenPatrolIdx = 0
+    X._reachedRing = false
+    X._launched = false
+    X._patrolIdx = 0
+    X._sitLockPaused = false
+    dbg("sail","ALL SAIL MODES STOPPED - cleaned up",true)
+end
+
+Tabs.Sea:AddToggle("AutoSeaEvent",{Title="Auto Sail (WASD drive + event hunt)", Default=false}):OnChanged(function(v)
+    F.AutoSeaEvent=v
+    if v then
+        F.AutoFarmLevel=false F.AutoFarmMaterial=false F.AutoBoss=false F.Raid_Dark=false F.AutoChristmas=false
+        F.AutoMastery=false F.CitizenFarm=false F.BartiloFarm=false F.AutoFruitSniper=false F.AutoRainWait=false
+        F.AutoDraco=false F.AutoElite=false
+        X._lastBoat = nil
+        X._launched = false
+        X._patrolIdx = 0
+        X._reachedRing = false
+        X._ringIdx = 0
+        startSitLock()
+        startGodMode()
+        Fluent:Notify({Title="Sea", Content="auto sea event ON - buying boat", Duration=4})
+    else
+        stopAllSailMode()
+    end
+end)
+Tabs.Sea:AddSlider("DangerDepth",{Title="Depth into top zone (field units past entry edge)", Default=2500, Min=0, Max=15000, Rounding=0}):OnChanged(function(v) S.DangerDepth=v end); S.DangerDepth=2500
+Tabs.Sea:AddSlider("EdgeMargin",{Title="Map edge margin (studs)", Default=2500, Min=500, Max=8000, Rounding=0}):OnChanged(function(v) S.EdgeMargin=v end); S.EdgeMargin=2500
+Tabs.Sea:AddButton({Title="Scan Sea Events", Callback=function()
+    local hits = {}
+    for i=1,3 do local sb, lbl = findSeaBeastByTier(i); if sb then table.insert(hits, lbl.." hp="..tostring(sbHealth(sb))) end end
+    if findTerrorShark() then table.insert(hits, "Terror Shark") end
+    if findGhostShip() then table.insert(hits, "Ghost Ship") end
+    if #hits == 0 then hits = {"no events"} end
+    dbg("sea", table.concat(hits, " | "), true)
+    Fluent:Notify({Title="Sea", Content=table.concat(hits, " | "), Duration=6})
+end})
+Tabs.Sea:AddButton({Title="Buy Boat Now", Callback=function() buyBoat(F.BoatType or "Brig2") end})
+Tabs.Sea:AddToggle("AutoM1SeaBeast",{Title="Auto M1 Sea Beasts", Default=true}):OnChanged(function(v) F.AutoM1SeaBeast=v end); F.AutoM1SeaBeast=true
+Tabs.Sea:AddButton({Title="Hunt Sea Beast Now (M1)", Callback=function()
+    local sb = findAnySeaBeast() or findSeaBeastByTier(3) or findSeaBeastByTier(2) or findSeaBeastByTier(1)
+    if sb then
+        task.spawn(function()
+            tpToSeaBeast(sb); task.wait(0.5); seaBeastM1(sb)
+        end)
+    else
+        Fluent:Notify({Title="xSerndev", Content="no sea beast nearby", Duration=3})
+    end
+end})
+-- AUTO M1 LOOP: continuously finds and attacks sea beasts
+trackThread(task.spawn(function()
+    while not X.Killed do
+        if F.AutoM1SeaBeast and alive() then
+            local sb = findAnySeaBeast() or findSeaBeastByTier(3) or findSeaBeastByTier(2) or findSeaBeastByTier(1)
+            if sb and (sbHealth(sb) or 0) > 0 then
+                pcall(function() tpToSeaBeast(sb); task.wait(0.3); seaBeastM1(sb) end)
+                task.wait(0.5)
+            else
+                task.wait(1.0)
+            end
+        else
+            task.wait(0.5)
+        end
+    end
+end))
+
+----[ HIGH LEVEL (Sea 6+ rare spawns) ]----
+Tabs.HighLevel:AddToggle("SeaEvt_Leviathan",{Title="Hunt Leviathan", Default=false}):OnChanged(function(v) F.SeaEvt_Leviathan=v end)
+Tabs.HighLevel:AddToggle("SeaEvt_Prehistoric",{Title="Hunt Prehistoric Sea Beast", Default=false}):OnChanged(function(v) F.SeaEvt_Prehistoric=v end)
+Tabs.HighLevel:AddToggle("SeaEvt_KitsuneFruit",{Title="Snipe Kitsune Fruit", Default=false}):OnChanged(function(v) F.SeaEvt_KitsuneFruit=v end)
+Tabs.HighLevel:AddToggle("SeaEvt_ElderKitsune",{Title="Hunt Elder Kitsune", Default=false}):OnChanged(function(v) F.SeaEvt_ElderKitsune=v end)
+Tabs.HighLevel:AddToggle("SeaEvt_CursedPirate",{Title="Hunt Cursed Pirate", Default=false}):OnChanged(function(v) F.SeaEvt_CursedPirate=v end)
+Tabs.HighLevel:AddToggle("SeaEvt_Frozen",{Title="Hunt Frozen/Frost event", Default=false}):OnChanged(function(v) F.SeaEvt_Frozen=v end)
+Tabs.HighLevel:AddToggle("SeaEvt_HighLevel",{Title="Patrol Sea 6 rough waters", Default=false}):OnChanged(function(v) F.SeaEvt_HighLevel=v end)
+
+----[ DEDICATED HUNTS ]----
+Tabs.HighLevel:AddToggle("AutoLeviathanOnly",{Title="Auto Leviathan ONLY (buy boat, hunt Levi, nothing else)", Default=false}):OnChanged(function(v)
+    F.AutoLeviathanOnly=v
+    if v then
+        F.AutoSeaEvent=false F.AutoFrozenDim=false F.AutoRetrieveHeart=false
+        F.AutoFarmLevel=false F.AutoBoss=false F.Raid_Dark=false F.AutoChristmas=false
+        F.AutoPrehistoricIsland=false F.AutoKitsuneIsland=false
+        X._lastBoat=nil; startSitLock(); startGodMode()
+    else
+        stopAllSailMode()
+    end
+end)
+Tabs.HighLevel:AddToggle("AutoFrozenDim",{Title="Auto Frozen Dimension finder (sail + enter portal)", Default=false}):OnChanged(function(v)
+    F.AutoFrozenDim=v
+    if v then
+        F.AutoSeaEvent=false F.AutoLeviathanOnly=false F.AutoRetrieveHeart=false
+        F.AutoFarmLevel=false F.AutoBoss=false F.Raid_Dark=false F.AutoChristmas=false
+        F.AutoPrehistoricIsland=false F.AutoKitsuneIsland=false
+        X._lastBoat=nil; startSitLock(); startGodMode()
+    else
+        stopAllSailMode()
+    end
+end)
+Tabs.HighLevel:AddToggle("AutoRetrieveHeart",{Title="Auto Retrieve Leviathan Heart (harpoon + sail to Tiki)", Default=false}):OnChanged(function(v)
+    F.AutoRetrieveHeart=v
+    if v then
+        F.AutoSeaEvent=false F.AutoLeviathanOnly=false F.AutoFrozenDim=false
+        F.AutoFarmLevel=false F.AutoBoss=false F.Raid_Dark=false F.AutoChristmas=false
+        F.AutoPrehistoricIsland=false F.AutoKitsuneIsland=false
+        X._heartHarpooned = false
+        X._lastBoat=nil; startSitLock(); startGodMode()
+    else
+        stopAllSailMode()
+    end
+end)
+-- VERIFIED Leviathan clue bribe (InfoLeviathan stage advance)
+Tabs.HighLevel:AddToggle("Levi_BribeSpy",{Title="Bribe The Spy (auto-advance clue, 1500 frag/bribe)", Default=false}):OnChanged(function(v)
+    F.Levi_BribeSpy=v
+    X._leviClueStage = nil  -- recheck
+end)
+-- VERIFIED Prehistoric Island (PrehistoricIslandClient.lua dump) — needs participant attribute
+Tabs.HighLevel:AddToggle("AutoPrehistoricIsland",{Title="Auto Prehistoric Island (collect Dragon Eggs)", Default=false}):OnChanged(function(v)
+    F.AutoPrehistoricIsland=v
+    if v then
+        F.AutoSeaEvent=false F.AutoLeviathanOnly=false F.AutoFrozenDim=false F.AutoRetrieveHeart=false
+        F.AutoFarmLevel=false F.AutoBoss=false F.Raid_Dark=false F.AutoChristmas=false F.AutoKitsuneIsland=false
+        X._lastBoat=nil; startSitLock(); startGodMode()
+    else
+        stopAllSailMode()
+    end
+end)
+-- VERIFIED Blue Moon / Kitsune (BlueMoonClient.lua dump) — needs Lighting.IsBlueMoon
+Tabs.HighLevel:AddToggle("AutoKitsuneIsland",{Title="Auto Blue Moon (collect Blue Embers → Kitsune Fruit)", Default=false}):OnChanged(function(v)
+    F.AutoKitsuneIsland=v
+    if v then
+        F.AutoSeaEvent=false F.AutoLeviathanOnly=false F.AutoFrozenDim=false F.AutoRetrieveHeart=false
+        F.AutoFarmLevel=false F.AutoBoss=false F.Raid_Dark=false F.AutoChristmas=false F.AutoPrehistoricIsland=false
+        X._lastBoat=nil; startSitLock(); startGodMode()
+    else
+        stopAllSailMode()
+    end
+end)
+Tabs.HighLevel:AddToggle("Levi_UseHarpoon",{Title="Fire Harpoon during Leviathan fight", Default=true}):OnChanged(function(v) F.Levi_UseHarpoon=v end); F.Levi_UseHarpoon=true
+Tabs.HighLevel:AddButton({Title="Check DangerLevel + Location", Callback=function()
+    local dl = getDangerLevel()
+    local raw = getDangerRaw()
+    local loc = currentLocation()
+    local fog = hasLeviathanFog() and "YES" or "no"
+    local gra = isLeviathanGravityActive() and "YES" or "no"
+    local inWS = hasLeviathanInWorkspace() and "YES" or "no"
+    Fluent:Notify({Title="Sea State", Content="D"..dl.." ("..raw..") | "..loc.." | fog:"..fog.." | gravity:"..gra.." | levi_in_ws:"..inWS, Duration=10})
+end})
+Tabs.HighLevel:AddButton({Title="Danger Probe (field vs attribute)", Callback=function()
+    local _, r = getChar(); if not r then return end
+    local lvl, v = getgenv().xSern_Danger.levelAt(r.Position)
+    local msg = ("land distance field: %.0f | DangerLevel attr: L%d (raw %s)"):format(v or -1, getDangerLevel(), tostring(getDangerRaw()))
+    dbg("danger", msg, true); Fluent:Notify({Title="Danger", Content=msg, Duration=8})
+end})
+Tabs.HighLevel:AddButton({Title="Check Levi Clue Stage", Callback=function()
+    local s = getLeviClueStage()
+    Fluent:Notify({Title="Levi Clue", Content="stage " .. s .. "/5" .. (s==5 and " (FULL CLUE)" or ""), Duration=6})
+end})
+Tabs.HighLevel:AddButton({Title="Bribe Spy Now (1500 frag)", Callback=function()
+    task.spawn(function()
+        local spy = findSpy()
+        if spy and spy:FindFirstChild("HumanoidRootPart") then
+            tweenWait(spy.HumanoidRootPart.Position + Vector3.new(0, 3, 3), 280)
+            task.wait(0.3)
+        else
+            tweenWait(SpyPosTiki, 280)
+            task.wait(0.5)
+        end
+        local r = bribeSpy()
+        Fluent:Notify({Title="Bribe", Content=r == 0 and "need 1500 frag" or ("stage " .. tostring(r)), Duration=5})
+    end)
+end})
+Tabs.HighLevel:AddButton({Title="Open Leviathan Gate (Watcher)", Callback=function()
+    local ok = openLeviathanGate()
+    Fluent:Notify({Title="Watcher", Content=ok and "gate OPEN" or "failed (no Watcher / no allies)", Duration=5})
+end})
+Tabs.HighLevel:AddButton({Title="Repair My Boat (RefitBoat)", Callback=function()
+    local ok = repairBoat()
+    Fluent:Notify({Title="Repair", Content=ok and "repaired" or "failed", Duration=4})
+end})
+Tabs.HighLevel:AddButton({Title="Equip Volcanic Magnet", Callback=function()
+    local ok = equipVolcanicMagnet()
+    Fluent:Notify({Title="Magnet", Content=ok and "equipped from backpack" or "fired UseItem/EquipItem", Duration=4})
+end})
+Tabs.HighLevel:AddButton({Title="Scan High-Level Spawns", Callback=function()
+    local hits = {}
+    for cat, _ in pairs(HighLevelEvents) do
+        local saved = F[HighLevelEvents[cat].flag]
+        F[HighLevelEvents[cat].flag] = true
+        local t = findHighLevelTarget()
+        F[HighLevelEvents[cat].flag] = saved
+        if t then table.insert(hits, cat .. ":" .. t.Name) end
+    end
+    if #hits == 0 then hits = {"nothing high-level in view"} end
+    Fluent:Notify({Title="High Level Scan", Content=table.concat(hits, " | "), Duration=6})
+end})
+
+----[ RAIDS ]----
+Tabs.Raids:AddToggle("Raid_Dark",{Title="Auto Raid", Default=false}):OnChanged(function(v)
+    F.Raid_Dark=v
+    if v then F.AutoFarmLevel=false F.AutoFarmMaterial=false F.AutoBoss=false F.AutoSeaEvent=false F.AutoChristmas=false F.CitizenFarm=false F.BartiloFarm=false end
+end)
+Tabs.Raids:AddDropdown("RaidWeapon",{Title="Raid Weapon (LOCKED)", Values={"Melee","Sword"}, Default="Melee", Multi=false}):OnChanged(function(v) F.RaidWeapon=v end); F.RaidWeapon="Melee"
+Tabs.Raids:AddSlider("RaidPunchDelay",{Title="Raid/Sea-Beast Punch Delay (ms)", Default=15, Min=1, Max=200, Rounding=0}):OnChanged(function(v) S.RaidPunchDelay=v/1000 end); S.RaidPunchDelay=0.015
+
+----[ LAIRS (Update 31) ]----
+Tabs.Lairs:AddParagraph({Title="Cave Lairs", Content="walks to nearest CaveGate, waits for server gate view, fires Enter, clears enemies inside. Gate must be streamed in."})
+Tabs.Lairs:AddToggle("AutoLair",{Title="Auto Lair", Default=false}):OnChanged(function(v)
+    F.AutoLair=v
+    if v then F.AutoFarmLevel=false F.AutoFarmMaterial=false F.AutoBoss=false F.AutoSeaEvent=false F.Raid_Dark=false F.AutoChristmas=false F.CitizenFarm=false F.BartiloFarm=false end
+end)
+Tabs.Lairs:AddToggle("Lair_AutoLeave",{Title="Leave when server offers exit", Default=true}):OnChanged(function(v) F.Lair_AutoLeave=v end); F.Lair_AutoLeave=true
+Tabs.Lairs:AddButton({Title="Lair Status", Callback=function()
+    local msg = X.LairInfo and X.LairInfo() or "lair module not loaded"
+    dbg("lair", msg, true); Fluent:Notify({Title="Lair", Content=msg, Duration=6})
+end})
+
+----[ CHRISTMAS - all based on recon-found remotes ]----
+Tabs.Christmas:AddToggle("Xmas_SecretSanta",{Title="Secret Santa quests (VERIFIED U31, elf quest automated)", Default=true}):OnChanged(function(v) F.Xmas_SecretSanta=v end); F.Xmas_SecretSanta=true
+Tabs.Christmas:AddToggle("Xmas_Boss",{Title="Hunt Krampus/Santa Boss", Default=false}):OnChanged(function(v) F.Xmas_Boss=v end)
+Tabs.Christmas:AddToggle("Xmas_Snowman",{Title="Snowman Stack Event (unverified args)", Default=false}):OnChanged(function(v) F.Xmas_Snowman=v end)
+Tabs.Christmas:AddToggle("Xmas_Gifts",{Title="Collect Gift Boxes (unverified args)", Default=false}):OnChanged(function(v) F.Xmas_Gifts=v end)
+Tabs.Christmas:AddToggle("Xmas_Sacks",{Title="Collect Gift Sacks (unverified args)", Default=false}):OnChanged(function(v) F.Xmas_Sacks=v end)
+Tabs.Christmas:AddToggle("Xmas_PresentPad",{Title="Use Present Pad (unverified args)", Default=false}):OnChanged(function(v) F.Xmas_PresentPad=v end)
+Tabs.Christmas:AddToggle("Xmas_Chimney",{Title="Enter Chimney Rooms (unverified args)", Default=false}):OnChanged(function(v) F.Xmas_Chimney=v end)
+Tabs.Christmas:AddToggle("Xmas_KrampusExpress",{Title="Board Krampus Express (unverified args)", Default=false}):OnChanged(function(v) F.Xmas_KrampusExpress=v end)
+Tabs.Christmas:AddToggle("Xmas_KrampusGate",{Title="Enter Krampus Gate (unverified args)", Default=false}):OnChanged(function(v) F.Xmas_KrampusGate=v end)
+Tabs.Christmas:AddToggle("Xmas_SantaQuest",{Title="Auto Santa Quest (unverified args)", Default=false}):OnChanged(function(v) F.Xmas_SantaQuest=v end)
+Tabs.Christmas:AddToggle("Xmas_TreeElf",{Title="Auto Tree Elf Quest (unverified args)", Default=false}):OnChanged(function(v) F.Xmas_TreeElf=v end)
+Tabs.Christmas:AddToggle("Xmas_Sleigh",{Title="Spawn Christmas Sleigh (unverified args)", Default=false}):OnChanged(function(v) F.Xmas_Sleigh=v end)
+Tabs.Christmas:AddToggle("Xmas_CandyFarm",{Title="Farm Candy Cane Mobs", Default=false}):OnChanged(function(v) F.Xmas_CandyFarm=v end)
+Tabs.Christmas:AddToggle("AutoChristmas",{Title="AUTO CHRISTMAS (runs all enabled above)", Default=false}):OnChanged(function(v)
+    F.AutoChristmas=v
+    if v then F.AutoFarmLevel=false F.AutoFarmMaterial=false F.AutoBoss=false F.AutoSeaEvent=false F.Raid_Dark=false end
+end)
+Tabs.Christmas:AddButton({Title="Scan Entities", Callback=function()
+    local msg = {}
+    if U.findKrampus() then table.insert(msg, "KRAMPUS") end
+    if U.findSanta() then table.insert(msg, "Santa") end
+    if U.findSnowmanMob() then table.insert(msg, "Snowman") end
+    if U.findGiftBox() then table.insert(msg, "GiftBox") end
+    if U.findGiftSack() then table.insert(msg, "GiftSack") end
+    if U.findChimneyRoom() then table.insert(msg, "ChimneyRoom") end
+    if U.findPresentPad() then table.insert(msg, "PresentPad") end
+    if #msg == 0 then msg = {"nothing here - travel"} end
+    dbg("xmas", table.concat(msg, " | "), true)
+    Fluent:Notify({Title="Xmas", Content=table.concat(msg, " | "), Duration=6})
+end})
+Tabs.Christmas:AddButton({Title="Sweep All Gifts Nearby (50)", Callback=function()
+    task.spawn(function()
+        for i=1,50 do
+            local g = U.findGiftBox() or U.findGiftSack()
+            if not g then break end
+            U.collectGift(g)
+            task.wait(0.2)
+        end
+    end)
+end})
+
+----[ FRUITS ]----
+Tabs.Fruits:AddDropdown("FruitTarget",{Title="Target", Values={"any","Dragon","Leopard","Kitsune","Yeti","Dough","Shadow","Venom","Control","Spirit","Soul","Mammoth","T-Rex","Gas","Blizzard","Buddha","Portal","Phoenix","Rumble","Light","Magma","Quake","String","Rubber","Eagle"}, Default="any", Multi=false}):OnChanged(function(v) F.FruitTarget=v end); F.FruitTarget="any"
+Tabs.Fruits:AddToggle("AutoFruitSniper",{Title="Auto Fruit Sniper", Default=false}):OnChanged(function(v) F.AutoFruitSniper=v end)
+Tabs.Fruits:AddToggle("AutoRainWait",{Title="Auto Rain Wait", Default=false}):OnChanged(function(v) F.AutoRainWait=v end)
+Tabs.Fruits:AddButton({Title="Scan World Fruit", Callback=function()
+    local f = findWorldFruit()
+    Fluent:Notify({Title="xSerndev", Content=f and ("found: "..f.Name) or "none", Duration=4})
+end})
+Tabs.Fruits:AddButton({Title="Store All Backpack Fruits", Callback=function()
+    for _, v in LP.Backpack:GetChildren() do
+        if v.Name:find("Fruit") and v:IsA("Tool") then
+            local ori = v:GetAttribute("OriginalName") or v.Name
+            pcall(function() X.CF("StoreFruit", ori, v) end)
+        end
+    end
+end})
+
+----[ FIGHTING STYLES ]----
+Tabs.Melee:AddParagraph({Title="Fighting Styles", Content="UNVERIFIED: Buy* remote names and NPC coords are guessed. Watch the result before relying on them."})
+for name, info in pairs(getgenv().xSern_MeleeBuyers) do
+    Tabs.Melee:AddButton({Title="Unlock " .. name .. " (" .. info.sea .. ")", Callback=function()
+        if info.sea == "Sea1" then Travel.Sea1() elseif info.sea == "Sea2" then Travel.Sea2() else Travel.Sea3() end
+        task.wait(1.5)
+        tweenWait(info.pos, S.TweenSpeed or 280)
+        task.wait(0.5)
+        if info.remote then pcall(function() X.CF(info.remote) end) end
+    end})
+end
+Tabs.Melee:AddButton({Title="Buy All Haki (Buso/Geppo/Soru)", Callback=buyHaki})
+
+----[ RACE ]----
+Tabs.Race:AddParagraph({Title="Race: " .. LP.Data.Race.Value, Content="Draco is the new V5 race-awakening quest (DracoTrial remote)."})
+Tabs.Race:AddToggle("AutoDraco",{Title="Auto Draco Trial (V5)", Default=false}):OnChanged(function(v)
+    F.AutoDraco=v
+    if v then F.AutoFarmLevel=false F.AutoFarmMaterial=false F.AutoBoss=false F.AutoSeaEvent=false F.Raid_Dark=false F.AutoChristmas=false end
+end)
+Tabs.Race:AddButton({Title="Fire Draco Trial NOW", Callback=function()
+    if DracoTrial then
+        local ok, d = pcall(function() return X.IS(DracoTrial) end)
+        Fluent:Notify({Title="Draco", Content=ok and ("fired → "..tostring(d)) or ("err: "..tostring(d)), Duration=5})
+    else
+        Fluent:Notify({Title="Draco", Content="no DracoTrial remote", Duration=3})
+    end
+end})
+
+----[ RAINBOW HAKI ]----
+Tabs.Haki:AddParagraph({Title="Rainbow Haki (7 colors)", Content="unlock all 7 by completing color-specific feats. check progress below."})
+Tabs.Haki:AddButton({Title="Check My Haki Progress", Callback=function()
+    local prog = getgenv().xSern_checkHaki()
+    local msg = {}
+    for _, h in prog do table.insert(msg, h.name .. "=" .. (h.unlocked and "✓" or "✗")) end
+    if #msg == 0 then msg = {"no haki data"} end
+    dbg("haki", table.concat(msg, " | "), true)
+    Fluent:Notify({Title="Haki", Content=table.concat(msg, " | "), Duration=8})
+end})
+
+----[ ELITE HUNTER ]----
+Tabs.Elite:AddParagraph({Title="Elite Hunter", Content="Diablo, Deandre, Urban, Tyrant of the Skies. 30 kills = Yama unlock."})
+Tabs.Elite:AddButton({Title="Check Elite Points", Callback=function()
+    local p = getgenv().xSern_getElitePoints()
+    Fluent:Notify({Title="Elite", Content="progress: " .. tostring(p) .. "/30", Duration=5})
+end})
+Tabs.Elite:AddToggle("AutoElite",{Title="Auto Hunt Elites", Default=false}):OnChanged(function(v)
+    F.AutoElite=v
+    if v then F.AutoFarmLevel=false F.AutoFarmMaterial=false F.AutoBoss=false F.AutoSeaEvent=false F.Raid_Dark=false F.AutoChristmas=false end
+end)
+
+----[ TRIALS ]----
+Tabs.Trials:AddParagraph({Title="Trials", Content="Removed: the old trial coordinates were not real. Stand at a trial and use Debug > Scan Everything to log your position, then send it to add a verified teleport."})
+
+----[ EVENT (prospector / snowman / relic combos) ]----
+Tabs.Event:AddParagraph({Title="Event Systems", Content="Prospector mining, Snowman Stack, Relic combos — all discovered via recon remotes."})
+Tabs.Event:AddToggle("AutoProspector",{Title="Auto Prospector Drill (unverified args)", Default=false}):OnChanged(function(v) F.AutoProspector=v end)
+Tabs.Event:AddButton({Title="Fire Snowman Stack", Callback=getgenv().xSern_autoSnowmanStack})
+Tabs.Event:AddParagraph({Title="Relic Combos", Content="RelicCrowMark, RelicDeadeye, RelicPunish, RelicCombo, RelicOffhandSwap - fire via buttons."})
+for name, remote in pairs(getgenv().xSern_RelicRemotes) do
+    if remote then
+        Tabs.Event:AddButton({Title="Fire Relic " .. name, Callback=function()
+            pcall(function() X.FS(remote) end)
+            dbg("relic","fired " .. name, true)
+        end})
+    end
+end
+
+----[ ESP ]----
+Tabs.ESP:AddSlider("ESPInterval",{Title="Scan Interval (ms)", Default=200, Min=50, Max=5000, Rounding=0}):OnChanged(function(v) S.ESPInterval=v/1000 end); S.ESPInterval=0.2
+Tabs.ESP:AddToggle("ESPMaster",{Title="ESP Master", Default=false}):OnChanged(function(v) F.ESPMaster=v; if v then U.startESP() else U.stopESP() end end)
+Tabs.ESP:AddToggle("ESPPlayers",{Title="Players", Default=false}):OnChanged(function(v) F.ESPPlayers=v; if not v then U.clearESPTag("xSernESP_Player") end end)
+Tabs.ESP:AddToggle("ESPChests",{Title="Chests", Default=false}):OnChanged(function(v) F.ESPChests=v; if not v then U.clearESPTag("xSernESP_Chest") end end)
+Tabs.ESP:AddToggle("ESPFruits",{Title="Fruits", Default=false}):OnChanged(function(v) F.ESPFruits=v; if not v then U.clearESPTag("xSernESP_Fruit") end end)
+Tabs.ESP:AddToggle("ESPBosses",{Title="Bosses", Default=false}):OnChanged(function(v) F.ESPBosses=v; if not v then U.clearESPTag("xSernESP_Boss") end end)
+Tabs.ESP:AddToggle("ESPGifts",{Title="Xmas Gifts", Default=false}):OnChanged(function(v) F.ESPGifts=v; if not v then U.clearESPTag("xSernESP_Gift") end end)
+
+----[ TELEPORT - full map from recon Locations ]----
+getgenv().xSern_islands = {
+    Sea1 = {["Pirate Starter"]=Vector3.new(1014,16,1463), ["Marine Starter"]=Vector3.new(-2921,-11,2112), ["Middle Town"]=Vector3.new(-826,-4,1613), ["Jungle"]=Vector3.new(-1516,-4,-130), ["Desert"]=Vector3.new(1067,-14,4430), ["Frozen Village"]=Vector3.new(1277,-14,-1473), ["Pirate Village"]=Vector3.new(-1133,-4,4199), ["Marine Fortress"]=Vector3.new(-4935,-14,4318), ["Colosseum"]=Vector3.new(-1666,-14,-3242), ["Skylands"]=Vector3.new(-4248,1102,-370), ["Prison"]=Vector3.new(5278,-14,743), ["Magma Village"]=Vector3.new(-5528,-14,8691), ["Underwater City"]=Vector3.new(61380,-14,1222), ["Fountain City"]=Vector3.new(5657,-14,4419), ["Sewers"]=Vector3.new(-197,-546,107), ["Whirlpool"]=Vector3.new(4079,-14,-1815)},
+    Sea2 = {["Café"]=Vector3.new(-380,73,303), ["Kingdom of Rose"]=Vector3.new(-195,155,280), ["Mansion"]=Vector3.new(-393,367,688), ["Green Zone"]=Vector3.new(-2341,155,-3396), ["Graveyard Island"]=Vector3.new(-5578,88,-782), ["Dark Arena"]=Vector3.new(3807,12,-3452), ["Snow Mountain"]=Vector3.new(856,50,-5278), ["Hot and Cold"]=Vector3.new(-5734,49,-5146), ["Cursed Ship"]=Vector3.new(901,144,33073), ["Ice Castle"]=Vector3.new(6062,155,-6881), ["Forgotten Island"]=Vector3.new(-3194,155,-10795), ["Colosseum"]=Vector3.new(-1836,73,1360), ["Factory"]=Vector3.new(431,238,-433), ["Swan's Room"]=Vector3.new(2294,12,663), ["l'Église de Prophétie"]=Vector3.new(240,-58,1824)},
+    Sea3 = {["Tiki Outpost"]=Vector3.new(-16642,213,435), ["Hydra Island"]=Vector3.new(5299,-990,345), ["Castle on the Sea"]=Vector3.new(-5437,816,-2702), ["Dragon Dojo"]=Vector3.new(5704,1168,937), ["Haunted Castle"]=Vector3.new(-9531,-133,5763), ["Great Tree"]=Vector3.new(3036,816,-7150), ["Floating Turtle"]=Vector3.new(-12165,-549,-8455), ["Mansion"]=Vector3.new(-12548,290,-7487), ["Port Town"]=Vector3.new(-610,58,6436), ["Sea of Treats"]=Vector3.new(-1505,58,-10724), ["Secret Temple"]=Vector3.new(5226,64,859), ["Friendly Arena"]=Vector3.new(5013,73,-1571), ["Sealed Cavern"]=Vector3.new(10346,-2227,9646), ["Submerged Island"]=Vector3.new(10533,-2029,9940), ["Beautiful Pirate Domain"]=Vector3.new(5367,71,-226), ["Festive Snow"]=Vector3.new(-5411,781,-2682), ["North Pole (Candy)"]=Vector3.new(-1132,45,-14500)},
+}
+Tabs.Teleport:AddParagraph({Title="Note", Content="Sea 1 coords are from before the Update 30 rework and may be off. Invented entries (trials, observatories, Rough Sea) were removed."})
+for sea, list in pairs(getgenv().xSern_islands) do
+    local names = {}; for n, _ in pairs(list) do table.insert(names, n) end; table.sort(names)
+    Tabs.Teleport:AddParagraph({Title=sea, Content=""})
+    local dd = Tabs.Teleport:AddDropdown("tp_"..sea,{Title=sea, Values=names, Default=names[1], Multi=false})
+    Tabs.Teleport:AddButton({Title="TP "..sea, Callback=function()
+        local target = dd.Value
+        if target and list[target] then
+            if sea=="Sea1" then Travel.Sea1() elseif sea=="Sea2" then Travel.Sea2() else Travel.Sea3() end
+            task.wait(1); tweenWait(list[target], S.TweenSpeed or 280)
+        end
+    end})
+end
+
+----[ TUNING ]----
+Tabs.Tuning:AddSlider("TweenSpeed",{Title="Max Tween Speed (170 safe, 200 cap)", Default=170, Min=50, Max=200, Rounding=0}):OnChanged(function(v) S.TweenSpeed=v end); S.TweenSpeed=170
+Tabs.Tuning:AddSlider("AttackRange",{Title="Attack Range", Default=80, Min=20, Max=200, Rounding=0}):OnChanged(function(v) S.AttackRange=v end); S.AttackRange=80
+Tabs.Tuning:AddSlider("AttackHeight",{Title="Hover Height", Default=20, Min=0, Max=100, Rounding=0}):OnChanged(function(v) S.AttackHeight=v end); S.AttackHeight=20
+Tabs.Tuning:AddSlider("AttackOffset",{Title="Z Offset", Default=6, Min=-30, Max=30, Rounding=0}):OnChanged(function(v) S.AttackOffset=v end); S.AttackOffset=6
+
+----[ WEBHOOK ]----
+Tabs.Webhook:AddInput("WHURL",{Title="URL", Default="", Placeholder="https://discord..."}):OnChanged(function(v) X.Webhook.url=v end)
+Tabs.Webhook:AddButton({Title="Test", Callback=function() U.sendHook("test","xSerndev v6.5 on "..LP.Name, 5814783) end})
+
+----[ DEBUG ]----
+Tabs.Debug:AddParagraph({Title="Live Log", Content=""})
+local logBox = Tabs.Debug:AddParagraph({Title="log", Content="init..."})
+task.spawn(function()
+    task.wait(0.5)
+    if not logBox or not logBox.Instance then return end
+    for _, d in logBox.Instance:GetDescendants() do
+        if d:IsA("TextLabel") and d.Name:lower():find("content") then
+            d.TextSize = 11; d.Font = Enum.Font.Code
+            d.TextXAlignment = Enum.TextXAlignment.Left; d.TextYAlignment = Enum.TextYAlignment.Top
+            d.RichText = false; d.TextWrapped = true
+            logFrame = d; d.Text = "log ready\n"; break
+        end
+    end
+end)
+Tabs.Debug:AddButton({Title="Clear", Callback=function() uiLogBuffer={}; if logFrame then logFrame.Text="cleared\n" end; logCache={} end})
+Tabs.Debug:AddToggle("DebugAll",{Title="Verbose: log everything (also with all features off)", Default=false}):OnChanged(function(v) X.DebugAll = v end)
+Tabs.Debug:AddParagraph({Title="Trace log file", Content=X.LogFile and ("Workspace/" .. X.LogFile) or "executor has no appendfile — copy from console (F9)"})
+Tabs.Debug:AddButton({Title="Log My Position + Sea + Danger", Callback=function()
+    local _, r = getChar()
+    dbg("pos", ("pos=%s sea=%s danger=L%d(raw %s) location=%s"):format(r and X.ser(r.Position) or "-", World.Current(), getDangerLevel(), tostring(getDangerRaw()), tostring(currentLocation())), true)
+end})
+Tabs.Debug:AddButton({Title="Scan Sea Entities (Enemies/SeaBeasts/SeaEvents within 5000)", Callback=function()
+    local _, r = getChar(); if not r then return end
+    local n = 0
+    for _, folder in {"SeaBeasts", "SeaEvents"} do
+        for _, v in safeChildren(workspace:FindFirstChild(folder)) do X.dumpObj("scan_" .. folder, v, 30); n += 1 end
+    end
+    for _, v in safeEnemies() do
+        local p0 = v:FindFirstChild("HumanoidRootPart")
+        if p0 and (p0.Position - r.Position).Magnitude < 5000 then
+            local h = v:FindFirstChild("Humanoid")
+            dbg("scan_enemy", ("%s hp=%s/%s pos=%s dist=%d"):format(v.Name, h and math.floor(h.Health) or "-", h and math.floor(h.MaxHealth) or "-", X.ser(p0.Position), math.floor((p0.Position - r.Position).Magnitude)), true)
+            n += 1
+        end
+    end
+    for _, tg in {"SeaBoss", "CaveGate", "PrehistoricIslandDragonEgg", "ServerSeat"} do dbg("scan_tag", tg .. " tagged=" .. #CS:GetTagged(tg), true) end
+    dbg("scan", "sea entity scan done: " .. n .. " objects", true)
+end})
+Tabs.Debug:AddButton({Title="Scan NPCs within 300 studs", Callback=function()
+    local _, r = getChar(); if not r then return end
+    for _, v in safeChildren(workspace:FindFirstChild("NPCs")) do
+        local ok, pos = pcall(function() return v:GetPivot().Position end)
+        if ok and (pos - r.Position).Magnitude < 300 then X.dumpObj("scan_npc", v, 15) end
+    end
+end})
+Tabs.Debug:AddButton({Title="Scan My Boat", Callback=function()
+    local b = myBoat(); if not b then dbg("scan_boat", "no boat", true); return end
+    X.dumpObj("scan_boat", b, 40)
+    local hp, mx = boatHealth(); dbg("scan_boat", "health=" .. tostring(hp) .. "/" .. tostring(mx), true)
+    local seat = findServerSeatPart(b); if seat then X.dumpObj("scan_boat", seat, 10) end
+end})
+Tabs.Debug:AddButton({Title="Scan Everything", Callback=function()
+    dbg("scan","=== scan ===", true)
+    dbg("scan","sea: " .. World.Current() .. " | level: " .. LP.Data.Level.Value, true)
+    dbg("scan","race: " .. LP.Data.Race.Value .. " | fruit: " .. LP.Data.DevilFruit.Value, true)
+    dbg("scan","enemies in workspace: " .. #safeEnemies(), true)
+    local ne = nearestEnemy(5000)
+    if ne then dbg("scan","nearest: " .. ne.Name .. " @ " .. math.floor(dist(ne.HumanoidRootPart)), true) else dbg("scan","no enemies within 5000", true) end
+    if U.findKrampus() then dbg("scan","Krampus PRESENT", true) end
+    if U.findGiftBox() then dbg("scan","gift box present", true) end
+    if U.findChimneyRoom() then dbg("scan","chimney present", true) end
+    local sb = findAnySeaBeast(); if sb then sbLogStructure(sb); dbg("scan","sea beast hp=" .. tostring(sbHealth(sb)), true) end
+    dbg("scan","=== done ===", true)
+end})
+
+----[ SETTINGS + UNINJECT ]----
+local function doUninject()
+    if X.Killed then return end
+    dbg("uninject","start", true)
+    X.Killed = true
+    for k in pairs(F) do F[k] = false end
+    pcall(U.stopESP); pcall(stopTween); pcall(U.disableAntiAFK)
+    pcall(stopSitLock); pcall(stopGodMode); pcall(releaseAllKeys); pcall(stopBoatBoost)
+    pcall(function() getgenv().xSern_playerNoclip.stop() end)
+    pcall(function()
+        local b = myBoat()
+        if b then for _, p in b:GetDescendants() do if p:IsA("BasePart") and p.CollisionGroup ~= "Default" then p.CollisionGroup = "Default" end end end
+        local c = LP.Character
+        if c then for _, p in c:GetDescendants() do if p:IsA("BasePart") and p.CollisionGroup ~= "Default" then p.CollisionGroup = "Default" end end end
+    end)
+    pcall(function() getgenv().xSern_WASDMacro.stop() end)
+    for _, c in ipairs(X.Connections) do pcall(function() c:Disconnect() end) end
+    for _, t in ipairs(X.Threads) do pcall(function() task.cancel(t) end) end
+    -- RESTORE CHARACTER state so character isn't stuck flying/ragdolled
+    local char, hrp, hum = getChar()
+    if hum then
+        pcall(function() hum.PlatformStand = false end)
+        pcall(function() hum.Sit = false end)
+        pcall(function() hum.WalkSpeed = 16 end)
+        pcall(function() hum.JumpPower = 50 end)
+        pcall(function() hum:SetStateEnabled(Enum.HumanoidStateType.FallingDown, true) end)
+        pcall(function() hum:SetStateEnabled(Enum.HumanoidStateType.Dead, true) end)
+        pcall(function() hum:SetStateEnabled(Enum.HumanoidStateType.Running, true) end)
+        pcall(function() hum:SetStateEnabled(Enum.HumanoidStateType.Jumping, true) end)
+        pcall(function() hum:ChangeState(Enum.HumanoidStateType.Running) end)
+    end
+    if char then
+        for _, d in char:GetDescendants() do
+            if d.Name == "fixvelo" or d.Name == "BoatSeatWeld" then pcall(function() d:Destroy() end) end
+            if d:IsA("BasePart") then
+                pcall(function() d.AssemblyLinearVelocity = Vector3.zero end)
+                pcall(function() d.AssemblyAngularVelocity = Vector3.zero end)
+                pcall(function() d.CanCollide = true end)  -- restore collision
+            end
+        end
+    end
+    pcall(function() Window:Destroy() end)
+    for _, g in CoreGui:GetChildren() do if g.Name:find("Fluent") or g.Name == "SernUI" then pcall(function() g:Destroy() end) end end
+    task.wait(0.3)
+    getgenv().xSern = nil
+    print("[xSerndev v4] uninjected - char state restored")
+end
+X.Uninject = doUninject
+Tabs.Settings:AddButton({Title="Uninject", Callback=doUninject})
+local CFG_FILE = CFG .. "/default.json"
+local function saveConfig()
+    if not hasfs then Fluent:Notify({Title="Config", Content="executor has no file API", Duration=4}); return end
+    local out = {}
+    for id, opt in pairs(Fluent.Options or {}) do
+        local ok, v = pcall(function() return opt.Value end)
+        if ok and (type(v) == "boolean" or type(v) == "number" or type(v) == "string") then out[id] = v end
+    end
+    writefile(CFG_FILE, HttpService:JSONEncode(out))
+    Fluent:Notify({Title="Config", Content="saved " .. CFG_FILE, Duration=4})
+end
+local function loadConfig(silent)
+    if not hasfs or not isfile(CFG_FILE) then if not silent then Fluent:Notify({Title="Config", Content="no saved config", Duration=4}) end return end
+    local ok, data = pcall(function() return HttpService:JSONDecode(readfile(CFG_FILE)) end)
+    if not ok or type(data) ~= "table" then return end
+    for id, v in pairs(data) do
+        local opt = Fluent.Options and Fluent.Options[id]
+        if opt then pcall(function() opt:SetValue(v) end) end
+    end
+    if not silent then Fluent:Notify({Title="Config", Content="loaded", Duration=4}) end
+end
+Tabs.Settings:AddButton({Title="Save Config", Callback=saveConfig})
+Tabs.Settings:AddButton({Title="Load Config", Callback=function() loadConfig(false) end})
+Tabs.Settings:AddToggle("AutoLoadCfg",{Title="Auto-load config on inject", Default=false}):OnChanged(function(v)
+    if hasfs then pcall(function() writefile(CFG .. "/autoload.txt", v and "1" or "0") end) end
+end)
+if hasfs and isfile(CFG .. "/autoload.txt") and readfile(CFG .. "/autoload.txt") == "1" then task.delay(1, loadConfig, true) end
+Tabs.Settings:AddParagraph({Title="Hotkeys", Content="Insert = show/hide menu (or click the X tab at the top centre) · RightControl = uninject"})
+trackConn(UIS.InputBegan:Connect(function(input, gp)
+    if gp then return end
+    if input.KeyCode == Enum.KeyCode.RightControl then doUninject() end
+end))
+
+Window:SelectTab(1)
+task.delay(2, function() X.Ready = true end)
+Fluent:Notify({Title="xSerndev v6.2", Content="Update 31 build (Lairs + Secret Santa)", Duration=5})
+if F.AntiAFK then U.enableAntiAFK() end
+dbg("init", "xSerndev v6.5 ready | level " .. LP.Data.Level.Value .. " | sea " .. World.Current(), true)
+
+end)()  -- end UI IIFE
