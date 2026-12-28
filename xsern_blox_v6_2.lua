@@ -943,16 +943,25 @@ do
     local lastWarn = 0
     trackConn(RunService.Heartbeat:Connect(function()
         if X.Killed then return end
-        if not (F.AutoSeaEvent or F.AutoLeviathanOnly or F.AutoFrozenDim or F.AutoRetrieveHeart) then X._seaHover = nil return end
+        if not (F.AutoSeaEvent or F.AutoLeviathanOnly or F.AutoFrozenDim or F.AutoRetrieveHeart or F.AutoM1SeaBeast) then X._seaHover = nil return end
         local c = LP.Character; local r = c and c:FindFirstChild("HumanoidRootPart"); local h = c and c:FindFirstChildOfClass("Humanoid")
         if not r or not h or h.Health <= 0 then return end
-        local fighting = tick() - (X._seaFightAt or 0) < 3
+        local fighting = tick() - (X._seaFightAt or 0) < 3 or X._retreating
         if h.SeatPart then
             if not fighting then return end
             pcall(function() h.Sit = false end)
         end
         local sy = X.seaY()
         local hoverY = sy + (S.SeaHoverHeight or 40)
+        -- LOW-HP RETREAT: hold far above the sea, out of reach of fish / crew / beasts, until healed
+        if X._retreating then
+            X._retreatPos = X._retreatPos or Vector3.new(r.Position.X, sy + (S.SeaRetreatHeight or 250), r.Position.Z)
+            X._seaFightAt = tick()  -- keeps the sit-lock off
+            if h.SeatPart then pcall(function() h.Sit = false end) end
+            r.CFrame = CFrame.new(X._retreatPos) * (r.CFrame - r.Position)
+            r.AssemblyLinearVelocity = Vector3.zero
+            return
+        end
         -- hold the fight hover point (fresh within 0.6 s)
         if X._seaHover and tick() - (X._seaHoverAt or 0) < 0.6 then
             r.CFrame = CFrame.new(X._seaHover) * (r.CFrame - r.Position)
@@ -1239,7 +1248,7 @@ local function seaBeastM1(sb)
     local offset = Vector3.new(0, S.SeaHoverHeight or 40, 6)
     local lock = RunService.Heartbeat:Connect(function()
         local _, r2, h2 = getChar()
-        if r2 and sb and sb.Parent and root.Parent then
+        if r2 and sb and sb.Parent and root.Parent and not X._retreating then
             -- fight flag refreshed every frame: the sit-lock re-seated the player 3 s into long beast fights
             X._seaFightAt = tick()
             local hp = X.aboveWater(root.Position + offset)
@@ -1258,7 +1267,7 @@ local function seaBeastM1(sb)
     local hitWeapon = (F.SeaWeapon == nil or F.SeaWeapon == "All") and (F.SeaM1Weapon or "Melee") or F.SeaWeapon
     local hp0, underSince = sbHealth(sb), nil
     local running = function() return F.AutoSeaEvent or F.AutoM1SeaBeast end
-    while sb and sb.Parent and (sbHealth(sb) or 0) > 0 and (tick() - t0) < maxTime and not X.Killed and running() do
+    while sb and sb.Parent and (sbHealth(sb) or 0) > 0 and (tick() - t0) < maxTime and not X.Killed and running() and not X._retreating do
         -- VERIFIED from the live log: attrs HealthEnabled=false + Act="Under" while the beast is submerged
         -- (no damage possible). Wait above it; give up after 10 s so sharks etc. aren't ignored.
         if sb:GetAttribute("HealthEnabled") == false then
@@ -2518,14 +2527,14 @@ X.fishPunch = function(target)
     h.PlatformStand = true
     local lock = RunService.Heartbeat:Connect(function()
         local _, r2 = getChar()
-        if r2 and tr.Parent and hum.Health > 0 then
+        if r2 and tr.Parent and hum.Health > 0 and not X._retreating then
             local hp = hoverPos()
             X._seaHover = hp; X._seaHoverAt = tick(); X._seaFightAt = tick()
             r2.CFrame = CFrame.lookAt(hp, tr.Position); r2.AssemblyLinearVelocity = Vector3.zero; r2.AssemblyAngularVelocity = Vector3.zero
         end
     end)
     local t0 = tick()
-    while hum.Health > 0 and tr.Parent and tick() - t0 < 30 and F.AutoSeaEvent and not X.Killed do
+    while hum.Health > 0 and tr.Parent and tick() - t0 < 30 and F.AutoSeaEvent and not X.Killed and not X._retreating do
         -- a fish that left the water (chasing us up) is out of reach of the sea fight: drop it
         if tr.Position.Y > X.seaY() + (S.SeaHoverHeight or 40) + 60 then dbg("sea", "fish left the water, skipping " .. target.Name, true); break end
         equipByTooltip(hitWeapon)
@@ -2562,14 +2571,14 @@ X.crewPunch = function(target)
     h.PlatformStand = true
     local lock = RunService.Heartbeat:Connect(function()
         local _, r2 = getChar()
-        if r2 and tr.Parent and hum.Health > 0 then
+        if r2 and tr.Parent and hum.Health > 0 and not X._retreating then
             local hp = hoverPos()
             X._seaHover = hp; X._seaHoverAt = tick(); X._seaFightAt = tick()
             r2.CFrame = CFrame.lookAt(hp, tr.Position); r2.AssemblyLinearVelocity = Vector3.zero
         end
     end)
     local t0 = tick()
-    while hum.Health > 0 and tr.Parent and tick() - t0 < 20 and F.AutoSeaEvent and not X.Killed do
+    while hum.Health > 0 and tr.Parent and tick() - t0 < 20 and F.AutoSeaEvent and not X.Killed and not X._retreating do
         equipByTooltip(hitWeapon)
         pcall(X.hitModel, target)
         if F.SeaUseSkills ~= false then pcall(X._crewAtk.hit, tr.Position) end
@@ -2579,6 +2588,31 @@ X.crewPunch = function(target)
     if h.Parent then h.PlatformStand = false end
     X.probe("seafight", "crew %s done hp=%s (%.1fs)", target.Name, tostring(hum.Health), tick() - t0)
 end
+
+--==[ SEA LOW-HP RETREAT ]==--
+-- Real "god mode" isn't possible from the client (the server owns HP). This is what actually keeps you alive:
+-- below S.SeaRetreatHP % HP every sea fight stops and you're held high above the water until S.SeaResumeHP %.
+task.spawn(function()
+    while task.wait(0.2) do
+        if X.Killed then break end
+        local sailing = F.AutoSeaEvent or F.AutoLeviathanOnly or F.AutoFrozenDim or F.AutoRetrieveHeart or F.AutoM1SeaBeast
+        local _, _, h = getChar()
+        if not F.SeaRetreat or not sailing or not h or h.Health <= 0 or h.MaxHealth <= 0 then
+            if X._retreating then X._retreating, X._retreatPos = false, nil end
+        else
+            local pct = h.Health / h.MaxHealth * 100
+            if not X._retreating and pct <= (S.SeaRetreatHP or 35) then
+                X._retreating, X._retreatPos = true, nil
+                stopTween()
+                dbg("sea", string.format("RETREAT: HP %.0f%% <= %d%% - holding above the sea until %d%%", pct, S.SeaRetreatHP or 35, S.SeaResumeHP or 90), true)
+                notify("Sea", string.format("Low HP (%.0f%%) - retreating up", pct), 4)
+            elseif X._retreating and pct >= (S.SeaResumeHP or 90) then
+                X._retreating, X._retreatPos = false, nil
+                dbg("sea", string.format("RETREAT over: HP %.0f%% - back to fighting/sailing", pct), true)
+            end
+        end
+    end
+end)
 
 --==[ BOAT HP WATCHER ]==--
 -- Runs independent of the sea loop so it also fires during fights / Leviathan / long sails.
@@ -2642,6 +2676,7 @@ local function autoSeaEvent()
     dbg("sea", "autoSeaEvent tick: level=" .. (F.SeaLevel or 3) .. " boat=" .. tostring(myBoat() ~= nil), true)
     -- STAGE 0: boat HP reset runs in its own watcher thread (see BOAT HP WATCHER); pause while it works
     if X._boatResetting then task.wait(0.5) return end
+    if X._retreating then task.wait(0.5) return end
     -- STAGE 1: hunt active target. Every target must be near the BOAT (not just the player): chasing a fish
     -- or beast across the map left the boat >2500 studs behind -> myBoat() = nil -> a new boat got bought.
     local SEA_RANGE = 1500
@@ -2987,7 +3022,7 @@ local function attackAllLeviathanParts()
 end
 
 local function autoLeviathan()
-    if X._boatResetting then task.wait(0.5) return end
+    if X._boatResetting or X._retreating then task.wait(0.5) return end
     X.probe("levi", "fog=%s gravity=%.2f inWS=%s parts=%d watcher=%s spy=%s clue=%s danger=L%d harpoonSeat=%s",
         tostring(hasLeviathanFog()), workspace.Gravity, tostring(hasLeviathanInWorkspace()), #findAllLeviathanParts(),
         tostring(findFrozenWatcher() ~= nil), tostring(findSpy() ~= nil), tostring(X._leviClueStage), getDangerLevel(), tostring(findHarpoonSeat() ~= nil))
@@ -5518,6 +5553,10 @@ Tabs.Sea:AddDropdown("SeaSkillKeys",{Title="Sea skill keys (untick transform mov
 end)
 Tabs.Sea:AddSlider("CrewHoverHeight",{Title="Ship crew: hover height above crew", Default=30, Min=3, Max=40, Rounding=0}):OnChanged(function(v) S.CrewHoverHeight=v end); S.CrewHoverHeight=30
 Tabs.Sea:AddSlider("CrewPunchDelay",{Title="Ship crew punch delay (ms)", Default=25, Min=10, Max=300, Rounding=0}):OnChanged(function(v) S.CrewPunchDelay=v/1000 end); S.CrewPunchDelay=0.025
+Tabs.Sea:AddToggle("SeaRetreat",{Title="Low-HP retreat during sea fights (keeps you alive)", Default=false}):OnChanged(function(v) F.SeaRetreat=v end)
+Tabs.Sea:AddSlider("SeaRetreatHP",{Title="Retreat at HP %", Default=35, Min=10, Max=80, Rounding=0}):OnChanged(function(v) S.SeaRetreatHP=v end); S.SeaRetreatHP=35
+Tabs.Sea:AddSlider("SeaResumeHP",{Title="Resume at HP %", Default=90, Min=40, Max=100, Rounding=0}):OnChanged(function(v) S.SeaResumeHP=v end); S.SeaResumeHP=90
+Tabs.Sea:AddSlider("SeaRetreatHeight",{Title="Retreat height above sea (studs)", Default=250, Min=80, Max=600, Rounding=0}):OnChanged(function(v) S.SeaRetreatHeight=v end); S.SeaRetreatHeight=250
 Tabs.Sea:AddSlider("BeastPunchDelay",{Title="Sea beast punch delay (ms)", Default=50, Min=10, Max=300, Rounding=0}):OnChanged(function(v) S.BeastPunchDelay=v/1000 end); S.BeastPunchDelay=0.05
 Tabs.Sea:AddSlider("FishPunchDelay",{Title="Fish punch delay (ms) - sharks/piranhas/terrorshark", Default=25, Min=10, Max=300, Rounding=0}):OnChanged(function(v) S.FishPunchDelay=v/1000 end); S.FishPunchDelay=0.025
 Tabs.Sea:AddSlider("SeaHoverHeight",{Title="Hover height above sea target", Default=40, Min=4, Max=60, Rounding=0}):OnChanged(function(v) S.SeaHoverHeight=v end); S.SeaHoverHeight=40
