@@ -2661,40 +2661,59 @@ local function hookInputModule()
                             end
                             return best
                         end
-                        -- TURN RATE (measured): yaw change per second per unit of steer we sent last frame. The route
-                        -- below only uses turns the boat can really make at this speed (log 21:16:22: a -21° turn 266
-                        -- studs before a rock at 150 studs/s was not possible -> hit).
+                        -- BOAT MODEL (measured live): heading, yaw rate, course over ground (drift) and turn response.
+                        -- The route only uses turns the boat can really make (log 21:16:22: a -21° turn 266 studs before
+                        -- a rock at 150 studs/s was not possible -> hit). Rudder delay and drift are simulated as well:
+                        -- the Monte Carlo test showed a 0.4 s rudder delay + drift alone caused contact in 7-37 % of runs
+                        -- when the route assumed an instant turn.
                         local yaw = math.atan2(flat.Z, flat.X)
+                        local function wrapA(a) return (a + math.pi) % (2 * math.pi) - math.pi end
+                        if P.kBoat ~= b.Name then P.kBoat, P.kTurn, P.kappa, P.kSamples = b.Name, nil, nil, 0 end
+                        local mem = getgenv().xSern_turnK2 and getgenv().xSern_turnK2[b.Name]
+                        if not P.kTurn and mem then P.kTurn, P.kappa, P.kSamples = mem.k, mem.kappa, 20 end
                         do
-                            if P.lastYaw and P.lastS and P.lastYawT and spd > 40 then
-                                local dtY = now - P.lastYawT
-                                if dtY > 0.03 and dtY < 0.5 and math.abs(P.lastS) >= 0.3 then
-                                    local dy = (yaw - P.lastYaw + math.pi) % (2 * math.pi) - math.pi
-                                    local k = (dy / dtY) / P.lastS
-                                    if math.abs(k) < 4 then
-                                        P.kTurn = P.kTurn and (P.kTurn * 0.85 + k * 0.15) or k
-                                        P.kSamples = (P.kSamples or 0) + 1
-                                        -- remembered across re-executes: the next run starts calibrated
-                                        if P.kSamples >= 8 then
-                                            getgenv().xSern_turnK = getgenv().xSern_turnK or {}
-                                            getgenv().xSern_turnK[b.Name] = P.kTurn
-                                        end
+                            local dtY = now - (P.lastYawT or now)
+                            if P.lastYaw and dtY > 0.005 and dtY < 0.5 then
+                                local rr = wrapA(yaw - P.lastYaw) / dtY
+                                P.yawRate = P.yawRate and (P.yawRate * 0.6 + rr * 0.4) or rr
+                            end
+                            P.lastYaw, P.lastYawT = yaw, now
+                            -- course over ground from position (the hull can slide sideways in turns)
+                            if not P.cPos or now - P.cT >= 0.15 then
+                                if P.cPos then
+                                    local dx, dz = cur.X - P.cPos.X, cur.Z - P.cPos.Z
+                                    if dx * dx + dz * dz > 9 then P.course = math.atan2(dz, dx) end
+                                end
+                                P.cPos, P.cT = cur, now
+                            end
+                            -- turn-rate calibration only from STEADY rudder (held >= 0.6 s), so rudder delay doesn't bias it
+                            if P.lastS ~= nil and math.abs(P.lastS - (P.steadyS or 99)) > 0.08 then P.steadyS, P.steadySince = P.lastS, now end
+                            if P.steadySince and now - P.steadySince > 0.6 and math.abs(P.steadyS) >= 0.3 and spd > 40 and P.yawRate then
+                                local k = P.yawRate / P.steadyS
+                                if math.abs(k) < 4 then
+                                    P.kTurn = P.kTurn and (P.kTurn * 0.9 + k * 0.1) or k
+                                    local kap = k / spd
+                                    P.kappa = P.kappa and (P.kappa * 0.9 + kap * 0.1) or kap
+                                    P.kSamples = (P.kSamples or 0) + 1
+                                    if P.kSamples >= 20 then
+                                        getgenv().xSern_turnK2 = getgenv().xSern_turnK2 or {}
+                                        getgenv().xSern_turnK2[b.Name] = {k = P.kTurn, kappa = P.kappa}
                                     end
                                 end
                             end
-                            P.lastYaw, P.lastYawT = yaw, now
                         end
-                        -- per boat type (a Guardian turns differently from a Brigade); a new boat model resets the estimate
-                        if P.kBoat ~= b.Name then P.kBoat, P.kTurn, P.kSamples = b.Name, nil, 0 end
-                        if not P.kTurn and getgenv().xSern_turnK and getgenv().xSern_turnK[b.Name] then P.kTurn, P.kSamples = getgenv().xSern_turnK[b.Name], 8 end
-                        local kT = P.kTurn
-                        if not kT or (P.kSamples or 0) < 8 or math.abs(kT) < 0.1 then kT = 0.5 end  -- uncalibrated: 29°/s, sign +
+                        local calibrated = (P.kSamples or 0) >= 20 and P.kTurn and math.abs(P.kTurn) >= 0.1
+                        local kT = calibrated and P.kTurn or 0.45                  -- uncalibrated: 26°/s, sign +
+                        local kap = calibrated and P.kappa or (0.45 / 150)
                         local turnSign = kT >= 0 and 1 or -1
-                        local yawMax = math.clamp(math.abs(kT) * 0.85, 0.12, 2.5)  -- 15 % safety on the measured rate
-                        if (P.kLogAt or 0) + 15 < now and (P.kSamples or 0) >= 8 then
+                        local vNow = math.max(spd, 40)
+                        -- planning rate: the lower of "fixed rate" and "fixed turning circle" models, minus 15 %
+                        local rateMax = math.clamp(math.min(math.abs(kT), math.abs(kap) * vNow) * 0.85, 0.08, 2.5)
+                        local TAU, TAUD = 0.45, 0.3   -- rudder delay / drift time constants used for prediction
+                        if (P.kLogAt or 0) + 15 < now and calibrated then
                             P.kLogAt = now
-                            dbg("sail", string.format("TURN RATE measured: full rudder = %.0f°/s (%d samples, sign %+d) -> turning circle %.0f studs at %.0f studs/s",
-                                math.deg(math.abs(P.kTurn)), P.kSamples, turnSign, spd / math.max(math.abs(P.kTurn), 0.05), spd), true)
+                            dbg("sail", string.format("TURN RATE measured: full rudder = %.0f°/s (sign %+d, %d samples) -> turning circle %.0f studs at %.0f studs/s",
+                                math.deg(math.abs(kT)), turnSign, P.kSamples, spd / math.max(math.abs(kT), 0.05), spd), true)
                         end
                         -- SCAN (72 hull casts) + LOCAL ROCK FIELD + ROUTE every 0.12 s; the chosen rudder is held in between
                         if now - P.at > 0.12 or P.steerS == nil then
@@ -2764,36 +2783,44 @@ local function hookInputModule()
                             end
                             local gx0, gz0 = goal.X, goal.Z
                             -- ROUTE: simulate the paths the boat can really sail - rudder s held for tTurn seconds, then
-                            -- straight - for 3 s of travel (200..480 studs). A path counts only if the hull (beam + 6
-                            -- studs) stays clear of every rock and every cast hit along it, bow included.
+                            -- straight - for 3.5 s of travel, starting from the boat's CURRENT yaw rate and course, with
+                            -- rudder delay and drift. A path counts only if the hull (bow, centre, stern; beam + 12 studs)
+                            -- stays clear of every rock and every cast hit along it.
                             local v = math.max(spd, 60)
-                            local H = math.clamp(v * 3, 200, 480)
-                            local STEP = 20
+                            local H = math.clamp(v * 3.5, 220, 480)
+                            local STEP = 15
                             local dtS = STEP / v
-                            local beam = hullHalf + 6
-                            local bow = halfLen * 0.8
+                            local beam = hullHalf + 12
+                            local bow = halfLen * 0.85
                             local prevS = P.steerS or 0
+                            local r0 = math.clamp(P.yawRate or 0, -rateMax * 1.5, rateMax * 1.5)
+                            local chi0 = P.course or yaw
+                            if math.abs(wrapA(chi0 - yaw)) > math.rad(60) then chi0 = yaw end  -- reversing / standing still
                             local best, bestF
                             local longest, longestD
-                            local feasible = 0
+                            local feasible, total = 0, 0
                             local function simulate(s, tTurn)
-                                local x, z, yw, t, d = cur.X, cur.Z, yaw, 0, 0
+                                local x, z, psi, chi, r, t, d = cur.X, cur.Z, yaw, chi0, r0, 0, 0
                                 local minGap = 120
+                                local kr, kd = math.min(1, dtS / TAU), math.min(1, dtS / TAUD)
                                 while d < H do
-                                    if t < tTurn then yw += turnSign * s * yawMax * dtS end
-                                    local cx, cz = math.cos(yw), math.sin(yw)
-                                    x += cx * STEP; z += cz * STEP; d += STEP; t += dtS
-                                    local bx, bz = x + cx * bow, z + cz * bow
-                                    local g = math.min(rockGap(x, z), rockGap(bx, bz)) - beam
-                                    local cg = math.min(castGap(x, z), castGap(bx, bz)) - halfLen * 0.2
+                                    local rT = (t < tTurn) and (turnSign * s * rateMax) or 0
+                                    r += (rT - r) * kr
+                                    psi += r * dtS
+                                    chi += wrapA(psi - chi) * kd
+                                    x += math.cos(chi) * STEP; z += math.sin(chi) * STEP; d += STEP; t += dtS
+                                    local hx, hz = math.cos(psi) * bow, math.sin(psi) * bow
+                                    local g = math.min(rockGap(x, z), rockGap(x + hx, z + hz), rockGap(x - hx, z - hz)) - beam
+                                    local cg = math.min(castGap(x, z), castGap(x + hx, z + hz)) - 12
                                     if cg < g then g = cg end
-                                    if g < 0 then return x, z, yw, d, minGap end  -- hit at distance d
+                                    if g < 0 then return x, z, psi, d, minGap end  -- hit at distance d
                                     if g < minGap then minGap = g end
                                 end
-                                return x, z, yw, nil, minGap
+                                return x, z, psi, nil, minGap
                             end
                             for _, s in {-1, -0.7, -0.45, -0.25, -0.1, 0, 0.1, 0.25, 0.45, 0.7, 1} do
                                 for _, tTurn in (s == 0 and {0} or {0.5, 1.2, 2.5, 99}) do
+                                    total += 1
                                     local ex, ez, ey, hitD, minGap = simulate(s, tTurn)
                                     if hitD then
                                         if not longestD or hitD > longestD then longestD, longest = hitD, s end
@@ -2804,7 +2831,7 @@ local function hookInputModule()
                                         local endAng = 0
                                         if gd > 1 then endAng = math.acos(math.clamp((math.cos(ey) * gdx + math.sin(ey) * gdz) / gd, -1, 1)) end
                                         local f = gd + endAng * 70
-                                              + math.max(0, 40 - minGap) * 4       -- keep ~40 studs from rocks when possible
+                                              + math.max(0, 40 - minGap) * 4       -- prefer ~40 studs beyond the margin
                                               + math.abs(s - prevS) * 25            -- no rudder flip-flop
                                               + math.abs(s) * math.min(tTurn, 3) * 5
                                         if not bestF or f < bestF then bestF, best = f, s end
@@ -2812,12 +2839,14 @@ local function hookInputModule()
                                 end
                             end
                             if best then
-                                P.steerS, P.boxed = best, false
-                                P.desc = string.format("rudder %+.2f (%d/%d paths clear for %.0f studs)", best, feasible, 41, H)
+                                P.steerS, P.boxed, P.brake = best, false, false
+                                P.desc = string.format("rudder %+.2f (%d/%d paths clear for %.0f studs)", best, feasible, total, H)
                             else
-                                -- no path clear at this speed: the one that gets furthest, and coast (less speed = tighter turn)
+                                -- no clear path at this speed: the path that gets furthest; coast (slower = tighter turn),
+                                -- and only if even that one hits within ~1.5 s of travel: brake
                                 P.steerS, P.boxed = longest or 0, true
-                                P.desc = string.format("NO clear path in %.0f studs -> rudder %+.2f (gets %.0f studs), coasting", H, longest or 0, longestD or 0)
+                                P.brake = (longestD or 0) < v * 1.5
+                                P.desc = string.format("NO clear path in %.0f studs -> rudder %+.2f (gets %.0f studs), %s", H, longest or 0, longestD or 0, P.brake and "BRAKING" or "coasting")
                             end
                             P.open, P.need = feasible, H
                             P.goalDist = math.sqrt((gx0 - cur.X) ^ 2 + (gz0 - cur.Z) ^ 2)
@@ -2826,16 +2855,16 @@ local function hookInputModule()
                         local s = P.steerS or 0
                         P.lastS = s
                         local ang = s * math.pi / 4  -- computeAxes turns this into steer = s * 127
-                        -- full throttle while a clear path exists; coast when none does; back off when the bow touches
-                        local thr = P.boxed and 0 or 127
+                        -- full throttle while a clear path exists; coast when none does; brake only right before contact
+                        local thr = P.boxed and (P.brake and -127 or 0) or 127
                         if front < 25 and not P.revUntil then P.revUntil = now + 3 end
                         if P.revUntil then
                             if now < P.revUntil and front < 90 then thr = -127; ang = 0; P.lastS = 0 else P.revUntil = nil end
                         end
                         if (X._pathLog or 0) + 2 < now then
                             X._pathLog = now
-                            dbg("sail", string.format("ROUTE %s | goal %.0f studs | front=%.0f spd=%.0f rocks=%d turn=%.0f°/s -> thr=%d",
-                                tostring(P.desc), P.goalDist or 0, front, spd, #P.rocks, math.deg(yawMax / 0.85), thr), true)
+                            dbg("sail", string.format("ROUTE %s | goal %.0f studs | front=%.0f spd=%.0f rocks=%d turn=%.0f°/s%s -> thr=%d",
+                                tostring(P.desc), P.goalDist or 0, front, spd, #P.rocks, math.deg(rateMax / 0.85), calibrated and "" or " (uncalibrated)", thr), true)
                         end
                         BoatHack._ahead, BoatHack._block = front, P.need
                         return ang, thr
