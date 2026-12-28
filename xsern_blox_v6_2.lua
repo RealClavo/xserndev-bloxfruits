@@ -3313,8 +3313,9 @@ end
 
 -- RESPAWN handler: when char dies, TP back to boat INSTEAD of re-buying
 trackConn(LP.CharacterAdded:Connect(function(c)
-    if not F.AutoSeaEvent then return end
-    dbg("sea","char respawned during AutoSeaEvent", true)
+    -- all auto-sail modes (Leviathan hunt / Frozen Dimension / Heart too), not only Sea Events
+    if not (F.AutoSeaEvent or F.AutoLeviathanOnly or F.AutoFrozenDim or F.AutoRetrieveHeart) then return end
+    dbg("sea","char respawned during an auto-sail mode", true)
     local hrp = c:WaitForChild("HumanoidRootPart", 5)
     if not hrp then return end
     task.wait(1)
