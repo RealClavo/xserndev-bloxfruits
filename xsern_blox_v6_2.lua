@@ -2359,8 +2359,24 @@ local function autoSeaEvent()
                     task.wait(0.5)
                     seaBeastM1(target)
                 elseif target:FindFirstChild("HumanoidRootPart") then
-                    tween(X.aboveWater(target.HumanoidRootPart.Position + Vector3.new(0, S.SeaHoverHeight or 14, 6)), S.TweenSpeed or 170)
-                    if dist(target.HumanoidRootPart) <= 60 then if (F.SeaWeapon or "All") ~= "All" then equipByTooltip(F.SeaWeapon) end; attackNearby(200, "native") end
+                    -- fish (Terrorshark/Shark/Piranha) swim UNDER water: hover above the surface right over them and
+                    -- attack their real position (M1 + skills aimed down). Distance is measured flat (XZ), not 3D.
+                    local tr = target.HumanoidRootPart
+                    local hover = X.aboveWater(tr.Position + Vector3.new(0, S.SeaHoverHeight or 14, 0))
+                    local _, myR = getChar()
+                    local flat = myR and (Vector3.new(myR.Position.X, 0, myR.Position.Z) - Vector3.new(tr.Position.X, 0, tr.Position.Z)).Magnitude or math.huge
+                    if flat > 25 then
+                        tween(hover, S.TweenSpeed or 170)
+                    elseif myR then
+                        stopTween()
+                        pcall(function() myR.CFrame = CFrame.new(hover); myR.AssemblyLinearVelocity = Vector3.zero end)
+                    end
+                    if flat <= 60 then
+                        if (F.SeaWeapon or "All") ~= "All" then equipByTooltip(F.SeaWeapon) end
+                        getgenv().xSern_nativeAttack(tr.Position)
+                    end
+                    X.probe("seafight", "%s flat=%.0f depth=%.0f hover=%s", target.Name, flat, tr.Position.Y - X.seaY(), X.ser(hover))
+                    task.wait(0.1)
                 else
                     tpToSeaBeast(target)
                 end
@@ -4073,6 +4089,22 @@ do
         return false
     end
 end
+
+trackThread(task.spawn(function()
+    while not X.Killed do
+        task.wait(1)
+        if F.AutoSeaEvent and BoatHack.sailTarget then
+            local b = myBoat(); local e = b and pickBoatPivot(b)
+            if e then
+                local d = (Vector3.new(e.Position.X, 0, e.Position.Z) - Vector3.new(BoatHack.sailTarget.X, 0, BoatHack.sailTarget.Z)).Magnitude
+                if d < 400 then
+                    local t = dangerSailTarget(F.SeaLevel or 3, e.Position, "sea")
+                    if t then getgenv().xSern_WASDMacro.setTarget(t) end
+                end
+            end
+        end
+    end
+end))
 
 --==[ MODE WATCHER: cancel travel when the active mode changes or is turned off ]==--
 X.ModeFlags = {"AutoFarmLevel","AutoMastery","CitizenFarm","BartiloFarm","AutoFarmMaterial","AutoBoss","AutoLeviathanOnly","AutoFrozenDim",
