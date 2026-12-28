@@ -2140,6 +2140,46 @@ local function hookInputModule()
                         end
                         local flat = Vector3.new(look.X, 0, look.Z); flat = flat.Magnitude > 0.01 and flat.Unit or Vector3.new(0, 0, -1)
                         local want = toTgtUnit
+                        -- DETOUR WAYPOINTS (islands): when the straight line to the target is blocked, pick ONE side and
+                        -- set an intermediate waypoint at the first open heading on that side; follow it, then re-check.
+                        -- The side stays committed for 20 s so the boat goes round the island instead of probing it.
+                        do
+                            local tgtDist = Vector3.new(toTgt.X, 0, toTgt.Z).Magnitude
+                            local ti = idxOf(toTgtUnit)
+                            local direct = P.clear[ti] or LEN
+                            local clearNeeded = math.min(tgtDist, 600)
+                            if P.wp then
+                                local toWp = Vector3.new(P.wp.X - cur.X, 0, P.wp.Z - cur.Z)
+                                if toWp.Magnitude < 90 or tick() > (P.wpUntil or 0) or direct >= clearNeeded then P.wp = nil end
+                            end
+                            if not P.wp and direct < clearNeeded then
+                                local sides = {1, -1}
+                                if P.detourSide and tick() - (P.detourAt or 0) < 20 then sides = {P.detourSide, -P.detourSide} end
+                                local pickI, pickS, pickK
+                                for _, sg in sides do
+                                    for k = 1, N / 2 do
+                                        local i = (ti - 1 + sg * k) % N + 1
+                                        if (P.clear[i] or LEN) >= 350 then
+                                            if not pickK or k < pickK - (sg == sides[1] and 3 or 0) then pickI, pickS, pickK = i, sg, k end
+                                            break
+                                        end
+                                    end
+                                    if pickI and sg == sides[1] and P.detourSide then break end  -- committed side found one
+                                end
+                                if pickI then
+                                    local d = dirOf(pickI)
+                                    P.wp = Vector3.new(cur.X, 0, cur.Z) + d * math.clamp((P.clear[pickI] or LEN) - 80, 150, 500)
+                                    P.wpUntil = tick() + 12
+                                    P.detourSide, P.detourAt = pickS, tick()
+                                    dbg("sail", string.format("DETOUR %s around obstacle: direct clear %.0f < %.0f -> waypoint %.0f° off, %.0f studs",
+                                        pickS > 0 and "right" or "left", direct, clearNeeded, pickK * 360 / N, (P.wp - Vector3.new(cur.X, 0, cur.Z)).Magnitude), true)
+                                end
+                            end
+                            if P.wp then
+                                local w = Vector3.new(P.wp.X - cur.X, 0, P.wp.Z - cur.Z)
+                                if w.Magnitude > 1 then want = w.Unit end
+                            end
+                        end
                         -- clearance needed ahead of the BOW at this speed (~4 s of travel, turning circle included)
                         local need = math.clamp(spd * 4, 160, 700)
                         local function sweepMin(i)
