@@ -2590,12 +2590,12 @@ local function openLeviathanGate()
     task.wait(0.2)
     local ok, r, r2 = pcall(function() return X.CF("OpenLeviathanGate") end)
     if ok then
-        if r == true then
+        if r then  -- VERIFIED: dialogue treats any truthy first value as "gate opened"
             dbg("levi","GATE OPENED - Leviathan summoning", true)
             return true
         end
         if r2 == -3 then dbg("levi","another crew already fighting Leviathan", true); return false end
-        dbg("levi","need more allies (5+ players in sea exploration group)", true)
+        dbg("levi","Watcher: you need more allies before the gate opens (server rule, crew/players nearby)", true)
     end
     return false
 end
@@ -2670,28 +2670,45 @@ local function autoLeviathan()
         tostring(hasLeviathanFog()), workspace.Gravity, tostring(hasLeviathanInWorkspace()), #findAllLeviathanParts(),
         tostring(findFrozenWatcher() ~= nil), tostring(findSpy() ~= nil), tostring(X._leviClueStage), getDangerLevel(), tostring(findHarpoonSeat() ~= nil))
     for _, part in findAllLeviathanParts() do X.dumpObj("levi", part.model, 20) break end
-    -- STAGE 0: spy bribe if enabled & stage < 5 (clue = 5 means "Leviathan is out there")
-    if F.Levi_BribeSpy then
-        local stage = X._leviClueStage or getLeviClueStage()
-        X._leviClueStage = stage
-        if stage < 5 and stage >= 0 then
-            local spy = findSpy()
-            if spy then
-                local hrp = spy:FindFirstChild("HumanoidRootPart")
-                if hrp then
-                    tween(hrp.Position + Vector3.new(0, 3, 3), S.TweenSpeed or 170)
-                    task.wait(0.5)
-                    local new = bribeSpy()
-                    if type(new) == "number" and new > 0 then X._leviClueStage = new end
-                    task.wait(1)
-                end
-            else
-                dbg("levi","traveling to Spy @ Tiki temple roof", true)
-                tweenWait(SpyPosTiki, S.TweenSpeed or 170)
-            end
+    -- STAGE 0 — VERIFIED (DialoguesList.lua, Spy): InfoLeviathan "1" -> -1 (nothing yet) or clue stage 1..5,
+    -- InfoLeviathan "2" (bribe, ƒ1500) -> 0 = not enough fragments, else the new stage. Stage 5 = "The Leviathan is out there!".
+    -- From stage 1 that is 4 bribes. We do NOT start hunting before stage 5 (sailing earlier is pointless).
+    if not X._leviClueAt or tick() - X._leviClueAt > 45 then
+        X._leviClueStage = getLeviClueStage(); X._leviClueAt = tick()
+        dbg("levi", "clue stage = " .. tostring(X._leviClueStage) .. "/5", true)
+    end
+    local stage = X._leviClueStage or -1
+    if stage < 5 then
+        if stage == -1 then
+            X.probe("levi_clue", "Spy knows nothing yet (stage -1): no Leviathan cycle on this server yet — waiting (try another server)")
+            task.wait(3); return
+        end
+        if not F.Levi_BribeSpy then
+            X.probe("levi_clue", "clue %d/5 — turn on 'Bribe The Spy' (needs %d more bribes, ƒ%d) or wait", stage, 5 - stage, (5 - stage) * 1500)
+            task.wait(3); return
+        end
+        if X._leviNoFrag and tick() - X._leviNoFrag < 60 then task.wait(3); return end
+        local spy = findSpy()
+        local spyPos = SpyPosTiki
+        if spy then pcall(function() spyPos = spy:GetPivot().Position end) end
+        if dist(spyPos) > 12 then
+            dbg("levi", "going to Spy for bribe " .. (stage) .. "/5", true)
+            tweenWait(spyPos + Vector3.new(0, 3, 3), S.TweenSpeed or 170)
+            task.wait(0.4)
             return
         end
+        local new = bribeSpy()
+        if new == 0 then
+            X._leviNoFrag = tick()
+            notify("Leviathan", "Not enough fragments for the bribe (ƒ1500)", 6)
+        elseif type(new) == "number" and new > 0 then
+            X._leviClueStage = new; X._leviClueAt = tick()
+            notify("Leviathan", "Bribe OK — clue " .. new .. "/5" .. (new >= 5 and " · Leviathan is out there!" or ""), 5)
+        end
+        task.wait(1.2)
+        return
     end
+    if not X._leviOutThere then X._leviOutThere = true; notify("Leviathan", "Clue 5/5 — the Leviathan is out there. Sailing to the ???? zone.", 6) end
     -- STAGE 1: need boat (Beast Hunter for Heart)
     if not myBoat() then
         if X._lastBoat == nil or (tick() - (X._lastBoat or 0)) > 15 then
@@ -2702,7 +2719,7 @@ local function autoLeviathan()
     end
     ensureSeated()
     -- STAGE 2: Leviathan ACTIVE? attack whichever segment is nearest
-    if isLeviathanActive() and hasLeviathanInWorkspace() then
+    if hasLeviathanInWorkspace() then
         releaseAllKeys()
         if attackAllLeviathanParts() then return end
     end
@@ -2714,14 +2731,20 @@ local function autoLeviathan()
     end
     -- STAGE 4: Frozen Watcher visible? try OpenLeviathanGate
     local watcher = findFrozenWatcher()
-    if watcher and watcher:FindFirstChild("HumanoidRootPart") then
-        local wd = dist(watcher.HumanoidRootPart)
-        if wd > 50 then
-            tweenBoat(watcher.HumanoidRootPart.Position + Vector3.new(0, 10, 10))
+    local wpos
+    if watcher then pcall(function() wpos = watcher:GetPivot().Position end) end
+    if wpos then
+        if dist(wpos) > 50 then
+            X.probe("levi_watcher", "Frozen Watcher found @ %s — sailing there (%.0f studs)", X.ser(wpos), dist(wpos))
+            tweenBoat(wpos + Vector3.new(0, 10, 10))
             return
         end
-        openLeviathanGate()
-        task.wait(2)
+        if (X._gateAt or 0) + 10 < tick() then
+            X._gateAt = tick()
+            local ok = openLeviathanGate()
+            notify("Leviathan", ok and "Gate opened — Leviathan incoming!" or "Watcher: need more allies / another crew is fighting", 6)
+        end
+        task.wait(1)
         return
     end
     -- STAGE 5: WASD-DRIVE escalating through verified Sea Level centers toward D7
@@ -4093,12 +4116,14 @@ end
 trackThread(task.spawn(function()
     while not X.Killed do
         task.wait(1)
-        if F.AutoSeaEvent and BoatHack.sailTarget then
+        local sailing = F.AutoSeaEvent or F.AutoLeviathanOnly or F.AutoFrozenDim or F.AutoRetrieveHeart
+        if sailing and BoatHack.sailTarget then
             local b = myBoat(); local e = b and pickBoatPivot(b)
             if e then
                 local d = (Vector3.new(e.Position.X, 0, e.Position.Z) - Vector3.new(BoatHack.sailTarget.X, 0, BoatHack.sailTarget.Z)).Magnitude
                 if d < 400 then
-                    local t = dangerSailTarget(F.SeaLevel or 3, e.Position, "sea")
+                    local lvl = F.AutoSeaEvent and (F.SeaLevel or 3) or 6
+                    local t = dangerSailTarget(lvl, e.Position, F.AutoSeaEvent and "sea" or "levi")
                     if t then getgenv().xSern_WASDMacro.setTarget(t) end
                 end
             end
@@ -5118,7 +5143,7 @@ end))
 
 ----[ HIGH LEVEL (Sea 6+ rare spawns) ]----
 ----[ LEVIATHAN ]----
-Tabs.HighLevel:AddParagraph({Title="Leviathan", Content="Sails WASD to the ???? zone, talks to the Spy / Frozen Watcher, fights the Leviathan and brings the heart back. Spy/gate/harpoon remotes are unverified: watch the trace log."})
+Tabs.HighLevel:AddParagraph({Title="Leviathan", Content="1) Bribes the Spy until clue 5/5 (verified). 2) Buys a boat, sails WASD to the ???? zone. 3) Opens the Frozen Watcher gate (verified; needs enough allies). 4) Fights the Leviathan. Harpoon + heart steps are unverified: watch the log."})
 Tabs.HighLevel:AddToggle("AutoLeviathanOnly",{Title="Auto Leviathan ONLY (buy boat, hunt Levi, nothing else)", Default=false}):OnChanged(function(v)
     F.AutoLeviathanOnly=v
     if v then
@@ -5154,7 +5179,7 @@ Tabs.HighLevel:AddToggle("AutoRetrieveHeart",{Title="Auto Retrieve Leviathan Hea
     end
 end)
 -- VERIFIED Leviathan clue bribe (InfoLeviathan stage advance)
-Tabs.HighLevel:AddToggle("Levi_BribeSpy",{Title="Bribe The Spy (auto-advance clue, 1500 frag/bribe)", Default=false}):OnChanged(function(v)
+Tabs.HighLevel:AddToggle("Levi_BribeSpy",{Title="Bribe The Spy until clue 5/5 (1500 frag/bribe)", Default=false}):OnChanged(function(v)
     F.Levi_BribeSpy=v
     X._leviClueStage = nil  -- recheck
 end)
@@ -5179,7 +5204,7 @@ Tabs.HighLevel:AddButton({Title="Check Levi Clue Stage", Callback=function()
     local s = getLeviClueStage()
     Fluent:Notify({Title="Levi Clue", Content="stage " .. s .. "/5" .. (s==5 and " (FULL CLUE)" or ""), Duration=6})
 end})
-Tabs.HighLevel:AddButton({Title="Bribe Spy Now (1500 frag)", Callback=function()
+Tabs.HighLevel:AddButton({Title="Bribe Spy until 5/5 (1500 frag each)", Callback=function()
     task.spawn(function()
         local spy = findSpy()
         if spy and spy:FindFirstChild("HumanoidRootPart") then
@@ -5189,8 +5214,14 @@ Tabs.HighLevel:AddButton({Title="Bribe Spy Now (1500 frag)", Callback=function()
             tweenWait(SpyPosTiki, 280)
             task.wait(0.5)
         end
-        local r = bribeSpy()
-        Fluent:Notify({Title="Bribe", Content=r == 0 and "need 1500 frag" or ("stage " .. tostring(r)), Duration=5})
+        local r
+        for _ = 1, 5 do
+            r = bribeSpy()
+            if type(r) ~= "number" or r <= 0 or r >= 5 then break end
+            task.wait(1)
+        end
+        X._leviClueStage, X._leviClueAt = (type(r) == "number" and r > 0) and r or X._leviClueStage, tick()
+        Fluent:Notify({Title="Bribe", Content=r == 0 and "need 1500 frag" or ("clue " .. tostring(r) .. "/5" .. (r == 5 and " — Leviathan is out there!" or "")), Duration=6})
     end)
 end})
 Tabs.HighLevel:AddButton({Title="Open Leviathan Gate (Watcher)", Callback=function()
