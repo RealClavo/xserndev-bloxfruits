@@ -2698,9 +2698,10 @@ local function hookInputModule()
                                 end
                                 P.cPos, P.cT = cur, now
                             end
-                            -- turn-rate calibration only from STEADY rudder (held >= 0.6 s), so rudder delay doesn't bias it
-                            if P.lastS ~= nil and math.abs(P.lastS - (P.steadyS or 99)) > 0.08 then P.steadyS, P.steadySince = P.lastS, now end
-                            if P.steadySince and now - P.steadySince > 0.6 and math.abs(P.steadyS) >= 0.3 and spd > 40 and P.yawRate then
+                            -- turn-rate calibration only from FULL input held >= 0.6 s: then the game's helm is at its cap,
+                            -- so this is the real maximum turn rate (the helm is an integrator, see HELM SERVO below)
+                            if P.lastU ~= nil and P.lastU ~= (P.steadyS or 99) then P.steadyS, P.steadySince = P.lastU, now end
+                            if P.steadySince and now - P.steadySince > 0.6 and math.abs(P.steadyS) >= 0.99 and spd > 40 and P.yawRate then
                                 local k = P.yawRate / P.steadyS
                                 if math.abs(k) < 4 then
                                     P.kTurn = P.kTurn and (P.kTurn * 0.9 + k * 0.1) or k
@@ -2721,7 +2722,17 @@ local function hookInputModule()
                         local vNow = math.max(spd, 40)
                         -- planning rate: the lower of "fixed rate" and "fixed turning circle" models, minus 15 %
                         local rateMax = math.clamp(math.min(math.abs(kT), math.abs(kap) * vNow) * 0.85, 0.08, 2.5)
-                        local TAU, TAUD = 0.45, 0.3   -- rudder delay / drift time constants used for prediction
+                        -- helm ramp time (measured: full input from ~straight until 63 % of the max turn rate), +20 % margin
+                        if P.rampT0 and P.yawRate and P.lastU and math.abs(P.lastU) >= 0.99 then
+                            local wNow = P.yawRate * turnSign * P.lastU
+                            if wNow >= 0.63 * rateMax / 0.85 then
+                                local tm = now - P.rampT0
+                                if tm > 0.03 and tm < 2 then P.tauEst = P.tauEst and (P.tauEst * 0.8 + tm * 0.2) or tm end
+                                P.rampT0 = nil
+                            end
+                        end
+                        local TAU = math.clamp((P.tauEst or 0.4) * 1.2, 0.15, 1.5)
+                        local TAUD = 0.3   -- drift time constant used for prediction
                         if (P.kLogAt or 0) + 15 < now and calibrated then
                             P.kLogAt = now
                             dbg("sail", string.format("TURN RATE measured: full rudder = %.0f°/s (sign %+d, %d samples) -> turning circle %.0f studs at %.0f studs/s",
@@ -2870,19 +2881,36 @@ local function hookInputModule()
                         local vS = P.vSigned or spd
                         local s = P.steerS or 0
                         P.lastS = s
-                        local ang = s * math.pi / 4  -- computeAxes turns this into steer = s * 127
+                        -- HELM SERVO. VERIFIED (Boats/Sim/Steering.lua step() + Config.lua): for boats without a fixed turn
+                        -- radius the helm is an INTEGRATOR - |input| < 0.5 (INPUT_THRESHOLD) = let go (helm decays to
+                        -- straight), |input| >= 0.5 = helm moves further at a rate ~ input, capped; yaw rate = helm x
+                        -- speed/maxSpeed. So input -0.45 did NOTHING (log 21:50:29-58: steer -58 for 30 s, heading unchanged,
+                        -- "turn rate 0°/s"). The route's rudder s is a wanted TURN RATE; full input until the measured yaw
+                        -- rate gets there, 0 inside the band. s = +-1 is held as full input (that also calibrates the max).
+                        local u
+                        if math.abs(s) >= 0.99 then
+                            u = s > 0 and 1 or -1
+                        else
+                            local wantW = s * rateMax
+                            local w = (P.yawRate or 0) * turnSign
+                            local db = math.max(math.rad(2), rateMax * 0.08)
+                            if wantW - w > db then u = 1 elseif wantW - w < -db then u = -1 else u = 0 end
+                        end
+                        if u ~= 0 and u ~= P.lastU and math.abs((P.yawRate or 0)) < rateMax * 0.3 then P.rampT0 = now end
+                        P.lastU = u
+                        local ang = u * math.pi / 4  -- computeAxes turns this into steer = u * 127
                         -- full throttle while a clear path exists; coast when none does; brake only right before contact,
                         -- only while still moving forward, and only with room behind
                         local thr = 127
                         if P.boxed then thr = (P.brake and vS > 25 and rear > 40) and -127 or 0 end
                         if front < 25 and not P.revUntil and rear > 60 then P.revUntil = now + 3 end
                         if P.revUntil then
-                            if now < P.revUntil and front < 90 and rear > 40 then thr = -127; ang = 0; P.lastS = 0 else P.revUntil = nil end
+                            if now < P.revUntil and front < 90 and rear > 40 then thr = -127; ang = 0; P.lastS = 0; P.lastU = 0 else P.revUntil = nil end
                         end
                         -- the route only predicts FORWARD motion: going backwards, or boxed in and (almost) standing still,
                         -- the rudder stays straight - turning there swings the stern onto rocks (Monte Carlo runs A54/H58).
                         -- Getting out of a box is the stuck escape's job (it checks the room behind the stern too).
-                        if vS < -5 or (P.boxed and vS < 20) then ang = 0; P.lastS = 0 end
+                        if vS < -5 or (P.boxed and vS < 20) then ang = 0; P.lastS = 0; P.lastU = 0 end
                         if (X._pathLog or 0) + 2 < now then
                             X._pathLog = now
                             dbg("sail", string.format("ROUTE %s | goal %.0f studs | front=%.0f spd=%.0f rocks=%d turn=%.0f°/s%s -> thr=%d",
@@ -3628,6 +3656,18 @@ local function autoSeaEvent()
         end
         return best
     end
+    -- CREW TARGET LOCK: stay on one crew member until it is dead (max 25 s). The log (21:51:55-21:52:10) showed the
+    -- nearest crew member changing every tick while we flew between ships, under fire from ~15 pirates.
+    local function crewLock(kind, find)
+        local L = X._crewLock
+        if L and L.kind == kind and L.m.Parent and tick() - L.at < 25 then
+            local h0 = L.m:FindFirstChildOfClass("Humanoid"); local r0 = L.m:FindFirstChild("HumanoidRootPart")
+            if h0 and r0 and h0.Health > 0 and inRange(r0) then return L.m end
+        end
+        local m = find()
+        X._crewLock = m and {m = m, kind = kind, at = tick()} or nil
+        return m
+    end
     local function beastOfTier(tier)
         local v = findSeaBeastByTier(tier)
         return v and inRange(sbRoot(v)) and v or nil
@@ -3640,10 +3680,14 @@ local function autoSeaEvent()
         {F.SeaEvt_Shark,   function() return nearestEnemy(function(_, l) return l:find("shark") ~= nil and not l:find("terror") end) end},
         {F.SeaEvt_Piranha, function() return nearestEnemy(function(_, l) return l:find("piranha") ~= nil end) end},
         -- Ship Raid crew (seen in game: "Pirate Helmsman [Lv. 2000]", "Pirate Gunner …")
-        {F.SeaEvt_PirateShip, kind = "crew", function() return nearestEnemy(function(n) return n:find("Helmsman") ~= nil or n:find("^Pirate ") ~= nil end) end},
+        -- Gunners first: they are the ones shooting at you and the boat
+        {F.SeaEvt_PirateShip, kind = "crew", function() return crewLock("pirate", function()
+            return nearestEnemy(function(n) return n:find("Gunner") ~= nil end)
+                or nearestEnemy(function(n) return n:find("Helmsman") ~= nil or n:find("^Pirate ") ~= nil end)
+        end) end},
         -- Ghost ship crew (seen in game: "Fish Crew Member [Lv. 2000]"); the hull itself is not a target
-        {F.SeaEvt_Ghost, kind = "crew", function() return nearestEnemy(function(_, l)
-            return (l:find("crew") or l:find("ghost") or l:find("haunt") or l:find("raider") or l:find("deckhand")) ~= nil end) end},
+        {F.SeaEvt_Ghost, kind = "crew", function() return crewLock("ghost", function() return nearestEnemy(function(_, l)
+            return (l:find("crew") or l:find("ghost") or l:find("haunt") or l:find("raider") or l:find("deckhand")) ~= nil end) end) end},
         -- the ENEMY SHIPS themselves, after their crew (checked after the crew entries on purpose)
         {F.SeaEvt_PirateShip or F.SeaEvt_Ghost, kind = "ship", function()
             local bf = workspace:FindFirstChild("Boats")
