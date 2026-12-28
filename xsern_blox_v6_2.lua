@@ -622,8 +622,8 @@ do
     local target = findEnemy(mob) or nearestEnemy(300, mob)
     if target and target:FindFirstChild("HumanoidRootPart") then
         local ranged = (weapon == "Gun" or weapon == "Fruit")
-        -- guns/fruit: stand off to the side and a bit up so the shot has a clear line; melee/sword: hover as before
-        local off = ranged and Vector3.new(0, S.MasteryRangedHeight or 8, S.MasteryRangedDist or 22) or Vector3.new(0, S.AttackHeight or 20, S.AttackOffset or 6)
+        -- guns/fruit: hang straight above the mob and fire downward (camera aim points at the mob's root below)
+        local off = ranged and Vector3.new(0, S.MasteryRangedHeight or 18, 0) or Vector3.new(0, S.AttackHeight or 20, S.AttackOffset or 6)
         tween(target.HumanoidRootPart.Position + off, S.TweenSpeed or 170)
         if dist(target.HumanoidRootPart) <= (S.AttackRange or 80) then
             if ranged then
@@ -2500,49 +2500,49 @@ function U.findChimneyRoom()
     for _, room in safeChildren(cr) do if room:IsA("Model") then return room end end
 end
 
--- CONFIRMED FROM RECON: gift parts have canTouch=false by default
--- Game sets canTouch=true when player is within pickup range; then ChristmasEvent fires server
+-- VERIFIED (ChristmasLocal/GiftBoxConfig.lua + ChristmasTalk "Hunt" line): gift boxes are BROKEN, not collected.
+--   workspace.ChristmasGiftBoxes.ChristmasGiftBox, part "Core", attrs GiftBoxState ("Idle"/"Broken"), GiftBoxHits,
+--   HITS_TO_BREAK = 3. A thief mob (CollectionService tag "ChristmasGiftMob") jumps out -> beat it for the drops.
+-- UNVERIFIED: which attack registers a hit on the box (we use the native M1 aimed at Core and log GiftBoxHits).
 function U.collectGift(g)
-    if not g then return false end
-    local pos = g:IsA("Model") and g:GetPivot().Position or g.Position
-    -- hover right ON the gift, not above - canTouch flips on proximity
-    tweenWait(pos + Vector3.new(0, 2, 0), S.TweenSpeed or 170)
-    task.wait(0.25)
-    local _, r = getChar()
-    -- FORCE canTouch on all parts, then touch, then fire remote
-    for _, p in g:GetDescendants() do
-        if p:IsA("BasePart") then
-            pcall(function() p.CanTouch = true end)
-            if r then
-                pcall(firetouchinterest, r, p, 0)
-                task.wait()
-                pcall(firetouchinterest, r, p, 1)
-            end
+    if not g or not g.Parent then return false end
+    if g:GetAttribute("GiftBoxState") and g:GetAttribute("GiftBoxState") ~= "Idle" then return false end
+    local core = g:FindFirstChild("Core") or g:FindFirstChildWhichIsA("BasePart", true)
+    if not core then return false end
+    tweenWait(core.Position + Vector3.new(0, 3, 4), S.TweenSpeed or 170)
+    equipByTooltip(F.RaidWeapon or "Melee")
+    local h0 = g:GetAttribute("GiftBoxHits") or 0
+    local t0 = tick()
+    while g.Parent and (g:GetAttribute("GiftBoxState") or "Idle") == "Idle" and tick() - t0 < 10 and F.AutoChristmas do
+        if dist(core) > 12 then tween(core.Position + Vector3.new(0, 3, 4), S.TweenSpeed or 170) end
+        getgenv().xSern_nativeSingle(core.Position, false)
+        task.wait(0.25)
+    end
+    dbg("xmas", string.format("giftbox hits %s -> %s, state=%s (%.1fs)", tostring(h0), tostring(g:GetAttribute("GiftBoxHits")),
+        tostring(g:GetAttribute("GiftBoxState")), tick() - t0), true)
+    -- beat the thief that jumped out
+    local CS = game:GetService("CollectionService")
+    local t1 = tick()
+    while tick() - t1 < 20 and F.AutoChristmas do
+        local mob
+        for _, m in CS:GetTagged("ChristmasGiftMob") do
+            local hum = m:FindFirstChildOfClass("Humanoid"); local r = m:FindFirstChild("HumanoidRootPart")
+            if hum and r and hum.Health > 0 and (r.Position - core.Position).Magnitude < 200 then mob = m; break end
         end
+        if not mob then break end
+        dbg("xmas", "gift thief: " .. mob.Name, true)
+        X.slowPunch(mob, 8)
     end
-    -- fire ChristmasEvent with gift name + model (game-observed signature)
-    if XmasEvent then
-        pcall(function() X.FS(XmasEvent, "CollectGift", g.Name, g) end)
-        pcall(function() X.FS(XmasEvent, "Collect", g) end)
-        pcall(function() X.FS(XmasEvent, g.Name) end)
-        pcall(function() X.FS(XmasEvent, g) end)
-    end
-    -- prompts
-    for _, p in g:GetDescendants() do
-        if p:IsA("ProximityPrompt") then pcall(fireproximityprompt, p) end
-        if p:IsA("ClickDetector") then pcall(fireclickdetector, p) end
-    end
-    task.wait(0.15)
     return true
 end
 
 -- find ALL gift boxes/sacks sorted by distance (batch collection)
 function U.allGifts()
     local list = {}
-    for _, folder in {workspace:FindFirstChild("ChristmasGiftBoxes"), workspace:FindFirstChild("ChristmasGiftSacks")} do
+    for _, folder in {workspace:FindFirstChild("ChristmasGiftBoxes")} do
         if folder then
             for _, g in safeChildren(folder) do
-                if g:IsA("Model") and g:FindFirstChildWhichIsA("BasePart", true) then
+                if g:IsA("Model") and g:FindFirstChildWhichIsA("BasePart", true) and (g:GetAttribute("GiftBoxState") or "Idle") == "Idle" then
                     table.insert(list, g)
                 end
             end
@@ -2936,127 +2936,30 @@ local function autoChristmas()
         local g = U.findGiftBox(); if g then X.dumpObj("xmas", g, 15) end
         local pp = workspace:FindFirstChild("PresentPad"); if pp then X.dumpObj("xmas", pp, 15) end
     end
-    if F.Xmas_SecretSanta and getgenv().xSern_xmasSanta and getgenv().xSern_xmasSanta() then return end
-    -- 1) Krampus (boss priority) - usually spawns at Tiki
+    local XM = getgenv().xSern_xmas
+    if F.Xmas_SecretSanta and XM and XM.secretSanta() then return end
+    if F.Xmas_SantaQuest and XM and XM.santaRestock() then return end
+    if F.Xmas_TreeElf and XM and XM.treeElf() then return end
+    -- Krampus boss (spawned by the Tree Elf summon)
     if F.Xmas_Boss then
-        local k = U.findKrampus() or U.findSanta() or U.findFrostboss()
+        local k = U.findKrampus()
         if k and k:FindFirstChild("HumanoidRootPart") then
             dbg("xmas","boss: " .. k.Name, true)
-            tween(k.HumanoidRootPart.Position + Vector3.new(0, 20, 8), S.TweenSpeed or 170)
-            if dist(k.HumanoidRootPart) <= 80 then equipByTooltip(F.RaidWeapon or "Melee"); attackNearby(200) end
+            X.slowPunch(k, 10)
             return
         end
     end
-    -- 2) Snowman stack mini-event
-    if F.Xmas_Snowman then
-        local sm = U.findSnowmanMob()
-        if sm and sm:FindFirstChild("HumanoidRootPart") then
-            dbg("xmas","snowman: " .. sm.Name, true)
-            tween(sm.HumanoidRootPart.Position + Vector3.new(0, 15, 6), S.TweenSpeed or 170)
-            if dist(sm.HumanoidRootPart) <= 60 then
-                equipByTooltip(); attackNearby()
-                if SnowmanStack then pcall(function() X.FS(SnowmanStack, "Stack") end) end
-            end
-            return
-        end
+    -- Gift boxes: break them (3 hits) and beat the thief
+    if F.Xmas_Gifts then
+        local g = U.allGifts()[1]
+        if g then dbg("xmas", "gift box @ " .. X.ser(g:GetPivot().Position), true); U.collectGift(g); return end
     end
-    -- 3) Gift boxes + sacks - BATCH mode: get closest, then next closest, etc
-    if F.Xmas_Gifts or F.Xmas_Sacks then
-        local gifts = U.allGifts()
-        -- filter by toggle
-        local filtered = {}
-        for _, g in gifts do
-            local isBox = g.Parent and g.Parent.Name == "ChristmasGiftBoxes"
-            local isSack = g.Parent and g.Parent.Name == "ChristmasGiftSacks"
-            if (isBox and F.Xmas_Gifts) or (isSack and F.Xmas_Sacks) then
-                table.insert(filtered, g)
-            end
-        end
-        if #filtered > 0 then
-            -- collect top 3 closest in one pass (chain tween)
-            local maxC = math.min(3, #filtered)
-            for i = 1, maxC do
-                if filtered[i] and filtered[i].Parent then
-                    dbg("xmas","gift " .. i .. "/" .. maxC .. " " .. filtered[i].Name, true)
-                    U.collectGift(filtered[i])
-                end
-            end
-            return
-        end
-    end
-    -- 4) Present Pad
-    if F.Xmas_PresentPad then
-        local pp = U.findPresentPad()
-        if pp then
-            dbg("xmas","present pad", true)
-            local pos = pp:IsA("BasePart") and pp.Position or pp:GetPivot().Position
-            tweenWait(pos + Vector3.new(0,3,0), S.TweenSpeed or 170)
-            task.wait(0.4)
-            local pr = pp:FindFirstChildWhichIsA("ProximityPrompt", true)
-            if pr then pcall(fireproximityprompt, pr) end
-            task.wait(0.4)
-            return
-        end
-    end
-    -- 5) Chimney Room entry
-    if F.Xmas_Chimney then
-        local cr = U.findChimneyRoom()
-        if cr and RoomManager then
-            dbg("xmas","chimney room", true)
-            local pos = cr:GetPivot().Position
-            tweenWait(pos + Vector3.new(0,5,0), S.TweenSpeed or 170)
-            pcall(function() X.FS(RoomManager, "EnterRoom", cr) end)
-            pcall(function() X.FS(RoomManager, "Enter", cr.Name) end)
-            task.wait(1)
-            return
-        end
-    end
-    -- 6) Krampus Express
-    if F.Xmas_KrampusExpress and XmasKrampusExpress then
-        pcall(function() X.FS(XmasKrampusExpress, "Board") end)
-        pcall(function() X.FS(XmasKrampusExpress) end)
-        dbg("xmas","boarded express", true)
-        task.wait(1)
-        return
-    end
-    -- 7) Krampus Gate
-    if F.Xmas_KrampusGate and XmasKrampusGate then
-        pcall(function() X.FS(XmasKrampusGate, "Enter") end)
-        pcall(function() X.FS(XmasKrampusGate) end)
-        dbg("xmas","entered gate", true)
-        task.wait(1)
-        return
-    end
-    -- 8) Santa quest
-    if F.Xmas_SantaQuest and XmasSanta then
-        pcall(function() X.IS(XmasSanta, "Start") end)
-        pcall(function() X.IS(XmasSanta) end)
-        pcall(function() X.CF("ChristmasSanta") end)
-        dbg("xmas","santa quest", true)
-        task.wait(1)
-        return
-    end
-    -- 9) Tree Elf quest
-    if F.Xmas_TreeElf and XmasTreeElf then
-        pcall(function() X.IS(XmasTreeElf, "Start") end)
-        pcall(function() X.IS(XmasTreeElf) end)
-        dbg("xmas","tree elf quest", true)
-        task.wait(1)
-        return
-    end
-    -- 10) Candy Cane farm
     if F.Xmas_CandyFarm then
         farmMaterial("Candy Cane")
         return
     end
-    -- 11) Sleigh (if boat-replacement vehicle)
-    if F.Xmas_Sleigh and XmasSleigh then
-        pcall(function() X.FS(XmasSleigh, "Spawn") end)
-        dbg("xmas","sleigh spawn", true)
-        task.wait(2)
-        return
-    end
-    dbg("xmas","nothing enabled matched")
+    if (X._xmasIdleLog or 0) + 15 < tick() then X._xmasIdleLog = tick(); dbg("xmas","nothing to do right now (all enabled parts idle)", true) end
+    task.wait(1)
 end
 
 --==[ PREHISTORIC ISLAND — VERIFIED from PrehistoricIslandClient.lua dump ]==--
@@ -4103,41 +4006,96 @@ do
     end
 end
 
---==[ CHRISTMAS 2026 — Secret Santa quests ]==--
--- VERIFIED from DialoguesList/NPCs/SecretSanta.lua:
---   Net RF/InteractChristmasNPC:InvokeServer() -> (text, accepted:boolean, questIdx) | "CompletedAll"
---   Net RF/GetQuestsCompleted:InvokeServer() -> number completed (0..3)
---   quest 1 = defeat 5 elf enemies near your level, 2 = destroy 5 red magic trees, 3 = collect 3 holiday chests
--- UNKNOWN: entity names of red trees and holiday chests -> those two stay gated (log only).
+X.slowPunch = slowPunchTarget
+--==[ CHRISTMAS 2026 — verified NPC flows ]==--
+-- Secret Santa (DialoguesList/NPCs/SecretSanta.lua):
+--   Net RF/InteractChristmasNPC() -> (text, accepted, questIdx) | "CompletedAll";  RF/GetQuestsCompleted() -> 0..3
+--   quest 1 = 5 elf enemies near your level, 2 = 5 red magic trees, 3 = 3 holiday chests
+-- Santa Claus (ChristmasLocal/SantaConfig.lua): RF Remotes.ChristmasSanta("Status"|"Restock"), REACH 18,
+--   needs 10 "Christmas Stocking"; results Closed/Far/Busy/Short/Restocked/Undelivered
+-- Tree Elf (ChristmasLocal/TreeElfConfig.lua): RF Remotes.ChristmasTreeElf("Status"|"Summon"), REACH 18,
+--   stands at (-1311, 31.9, -14694.5); results Closed/Far/Busy/Summoned/Short/Snowed/Full/Summoning/Fighting/Cleared
+-- UNVERIFIED: NPC model locations (found at runtime by exact name), red-tree entity name (quest 2 stays gated).
 do
     local Net = RS:FindFirstChild("Modules") and RS.Modules:FindFirstChild("Net")
     local InteractRF = Net and Net:FindFirstChild("RF/InteractChristmasNPC")
     local CompletedRF = Net and Net:FindFirstChild("RF/GetQuestsCompleted")
-    getgenv().xSern_xmasSanta = function()
-        if not InteractRF then dbg("xmas", "RF/InteractChristmasNPC missing", true); return false end
-        if not X._xmasQuest or tick() - (X._xmasQuestAt or 0) > 30 then
-            local npcs = workspace:FindFirstChild("NPCs")
-            local npc
-            for _, v in safeChildren(npcs) do if v.Name:find("Santa") then npc = v; break end end
-            local hrp = npc and (npc:FindFirstChild("HumanoidRootPart") or npc.PrimaryPart)
-            if hrp and dist(hrp) > 15 then tweenWait(hrp.Position + Vector3.new(0, 3, 4), S.TweenSpeed or 170) end
-            local ok, text, accepted, idx = pcall(function() return X.IS(InteractRF) end)
+    local ELF_AT = Vector3.new(-1311, 31.9, -14694.5)
+    local XM = {}
+    local function npcPos(name)
+        for _, root in {workspace:FindFirstChild("NPCs"), RS:FindFirstChild("NPCs")} do
+            local m = root and root:FindFirstChild(name)
+            if m then local ok, cf = pcall(function() return m:GetPivot() end); if ok then return cf.Position, m end end
+        end
+    end
+    local function goNear(pos, reach)
+        if dist(pos) > reach then tweenWait(pos + Vector3.new(0, 3, 4), S.TweenSpeed or 170); task.wait(0.3) end
+        return dist(pos) <= reach + 4
+    end
+    local function ask(remote, cmd)
+        if not remote or not remote:IsA("RemoteFunction") then dbg("xmas", "remote missing for " .. tostring(cmd), true); return nil end
+        local ok, r = pcall(function() return X.IS(remote, cmd) end)
+        return ok and r or nil
+    end
+    function XM.secretSanta()
+        if X._xmasQuest == "done" then return false end
+        if not X._xmasQuestAt or tick() - X._xmasQuestAt > 30 then
             X._xmasQuestAt = tick()
+            if not InteractRF then dbg("xmas", "RF/InteractChristmasNPC missing", true); return false end
+            local pos = npcPos("Secret Santa")
+            if not pos then dbg("xmas", "Secret Santa NPC not found (workspace.NPCs / RS.NPCs) — retry in 30s", true); return false end
+            goNear(pos, 15)
+            local ok, text, accepted, idx = pcall(function() return X.IS(InteractRF) end)
             if not ok then dbg("xmas", "InteractChristmasNPC err " .. tostring(text), true); return false end
-            if text == "CompletedAll" then dbg("xmas", "Secret Santa: all 3 done", true); X._xmasQuest = "done"; return false end
-            X._xmasQuest = accepted and idx or X._xmasQuest
+            if text == "CompletedAll" then dbg("xmas", "Secret Santa: all 3 done", true); notify("Christmas", "Secret Santa: all 3 quests done", 5); X._xmasQuest = "done"; return false end
+            if accepted then X._xmasQuest = idx end
             local done = CompletedRF and select(2, pcall(function() return X.IS(CompletedRF) end))
-            dbg("xmas", ("Santa quest=%s completed=%s"):format(tostring(X._xmasQuest), tostring(done)), true)
+            dbg("xmas", ("Secret Santa text=%s accepted=%s quest=%s completed=%s"):format(tostring(text), tostring(accepted), tostring(X._xmasQuest), tostring(done)), true)
         end
         if X._xmasQuest == 1 then
             local elf = findEnemyContains("Elf")
-            if elf and elf:FindFirstChild("HumanoidRootPart") then slowPunchTarget(elf, 8); return true end
-            dbg("xmas", "quest1: no Elf enemy streamed in")
-        elseif X._xmasQuest == 2 or X._xmasQuest == 3 then
-            dbg("xmas", "quest " .. X._xmasQuest .. ": target entity name unknown — do manually or dump workspace during quest")
+            if elf and elf:FindFirstChild("HumanoidRootPart") then X.slowPunch(elf, 8); return true end
+            dbg("xmas", "quest 1: no Elf enemy streamed in")
+        elseif X._xmasQuest == 3 then
+            -- ASSUMPTION: "holiday chests" = the Christmas gift boxes (break 3)
+            local g = U.allGifts()[1]
+            if g then U.collectGift(g); return true end
+        elseif X._xmasQuest == 2 then
+            dbg("xmas", "quest 2 (red magic trees): entity name unknown — do it by hand once with Scan Entities on")
         end
         return false
     end
+    function XM.santaRestock()
+        if (X._santaAt or 0) + 60 > tick() then return false end
+        X._santaAt = tick()
+        local pos = npcPos("Santa Claus")
+        if not pos then dbg("xmas", "Santa Claus NPC not found — retry in 60s", true); return false end
+        goNear(pos, 18)
+        local st = ask(XmasSanta, "Status")
+        dbg("xmas", "Santa Status -> " .. X.ser(st), true)
+        local r = ask(XmasSanta, "Restock")
+        dbg("xmas", "Santa Restock -> " .. tostring(r), true)
+        if r == "Restocked" then notify("Christmas", "Santa restocked (10 stockings delivered)", 5); X._santaAt = 0
+        elseif r == "Short" then notify("Christmas", "Santa: need 10 Christmas Stockings", 5) end
+        return r == "Restocked"
+    end
+    function XM.treeElf()
+        if (X._elfAt or 0) + 45 > tick() then return false end
+        X._elfAt = tick()
+        goNear(ELF_AT, 18)
+        local st = ask(XmasTreeElf, "Status")
+        dbg("xmas", "Tree Elf Status -> " .. X.ser(st), true)
+        if type(st) == "table" and (st.Open or st.Fight) then
+            dbg("xmas", "Krampus fight already open — walk into the portal at the tree", true)
+            return false
+        end
+        local r = ask(XmasTreeElf, "Summon")
+        dbg("xmas", "Tree Elf Summon -> " .. tostring(r), true)
+        if r == "Summoned" then notify("Christmas", "Krampus summoned — portal opening at the tree", 6)
+        elseif r == "Short" then notify("Christmas", "Tree Elf: not enough items (break gift boxes)", 5) end
+        return false
+    end
+    getgenv().xSern_xmas = XM
 end
 
 trackThread(task.spawn(function()
@@ -5059,7 +5017,7 @@ Tabs.Mastery:AddButton({Title="Refresh mob list (after changing sea)", Callback=
     Fluent:Notify({Title="Mastery", Content=(#vals - 1) .. " mobs found in " .. World.Current(), Duration=4})
 end})
 Tabs.Mastery:AddToggle("MasterySkills",{Title="Gun/Fruit: also use skills Z-F", Default=true}):OnChanged(function(v) F.MasterySkills=v end); F.MasterySkills=true
-Tabs.Mastery:AddSlider("MasteryRangedDist",{Title="Gun/Fruit distance from mob", Default=22, Min=8, Max=60, Rounding=0}):OnChanged(function(v) S.MasteryRangedDist=v end); S.MasteryRangedDist=22
+Tabs.Mastery:AddSlider("MasteryRangedHeight",{Title="Gun/Fruit hover height above mob", Default=18, Min=6, Max=60, Rounding=0}):OnChanged(function(v) S.MasteryRangedHeight=v end); S.MasteryRangedHeight=18
 Tabs.Mastery:AddDropdown("MasteryWeapon",{Title="Weapon to grind", Values={"Melee","Sword","Gun","Fruit"}, Default="Melee", Multi=false}):OnChanged(function(v) F.MasteryWeapon=v end); F.MasteryWeapon="Melee"
 Tabs.Mastery:AddToggle("AutoMastery",{Title="Auto Mastery Farm", Default=false}):OnChanged(function(v)
     F.AutoMastery=v
@@ -5329,18 +5287,11 @@ Tabs.Raids:AddDropdown("RaidWeapon",{Title="Raid Weapon (LOCKED)", Values={"Mele
 Tabs.Raids:AddSlider("RaidPunchDelay",{Title="Raid/Sea-Beast Punch Delay (ms)", Default=15, Min=1, Max=200, Rounding=0}):OnChanged(function(v) S.RaidPunchDelay=v/1000 end); S.RaidPunchDelay=0.015
 
 ----[ CHRISTMAS - all based on recon-found remotes ]----
-Tabs.Christmas:AddToggle("Xmas_SecretSanta",{Title="Secret Santa quests (VERIFIED U31, elf quest automated)", Default=true}):OnChanged(function(v) F.Xmas_SecretSanta=v end); F.Xmas_SecretSanta=true
-Tabs.Christmas:AddToggle("Xmas_Boss",{Title="Hunt Krampus/Santa Boss", Default=false}):OnChanged(function(v) F.Xmas_Boss=v end)
-Tabs.Christmas:AddToggle("Xmas_Snowman",{Title="Snowman Stack Event (unverified args)", Default=false}):OnChanged(function(v) F.Xmas_Snowman=v end)
-Tabs.Christmas:AddToggle("Xmas_Gifts",{Title="Collect Gift Boxes (unverified args)", Default=false}):OnChanged(function(v) F.Xmas_Gifts=v end)
-Tabs.Christmas:AddToggle("Xmas_Sacks",{Title="Collect Gift Sacks (unverified args)", Default=false}):OnChanged(function(v) F.Xmas_Sacks=v end)
-Tabs.Christmas:AddToggle("Xmas_PresentPad",{Title="Use Present Pad (unverified args)", Default=false}):OnChanged(function(v) F.Xmas_PresentPad=v end)
-Tabs.Christmas:AddToggle("Xmas_Chimney",{Title="Enter Chimney Rooms (unverified args)", Default=false}):OnChanged(function(v) F.Xmas_Chimney=v end)
-Tabs.Christmas:AddToggle("Xmas_KrampusExpress",{Title="Board Krampus Express (unverified args)", Default=false}):OnChanged(function(v) F.Xmas_KrampusExpress=v end)
-Tabs.Christmas:AddToggle("Xmas_KrampusGate",{Title="Enter Krampus Gate (unverified args)", Default=false}):OnChanged(function(v) F.Xmas_KrampusGate=v end)
-Tabs.Christmas:AddToggle("Xmas_SantaQuest",{Title="Auto Santa Quest (unverified args)", Default=false}):OnChanged(function(v) F.Xmas_SantaQuest=v end)
-Tabs.Christmas:AddToggle("Xmas_TreeElf",{Title="Auto Tree Elf Quest (unverified args)", Default=false}):OnChanged(function(v) F.Xmas_TreeElf=v end)
-Tabs.Christmas:AddToggle("Xmas_Sleigh",{Title="Spawn Christmas Sleigh (unverified args)", Default=false}):OnChanged(function(v) F.Xmas_Sleigh=v end)
+Tabs.Christmas:AddToggle("Xmas_SecretSanta",{Title="Secret Santa quests (elves + gift boxes auto, red trees manual)", Default=true}):OnChanged(function(v) F.Xmas_SecretSanta=v end); F.Xmas_SecretSanta=true
+Tabs.Christmas:AddToggle("Xmas_Boss",{Title="Fight Krampus when he is up", Default=false}):OnChanged(function(v) F.Xmas_Boss=v end)
+Tabs.Christmas:AddToggle("Xmas_Gifts",{Title="Break Gift Boxes + beat thieves", Default=false}):OnChanged(function(v) F.Xmas_Gifts=v end)
+Tabs.Christmas:AddToggle("Xmas_SantaQuest",{Title="Santa Claus restock (10 Christmas Stockings)", Default=false}):OnChanged(function(v) F.Xmas_SantaQuest=v end)
+Tabs.Christmas:AddToggle("Xmas_TreeElf",{Title="Tree Elf: summon Krampus when you have the items", Default=false}):OnChanged(function(v) F.Xmas_TreeElf=v end)
 Tabs.Christmas:AddToggle("Xmas_CandyFarm",{Title="Farm Candy Cane Mobs", Default=false}):OnChanged(function(v) F.Xmas_CandyFarm=v end)
 Tabs.Christmas:AddToggle("AutoChristmas",{Title="AUTO CHRISTMAS (runs all enabled above)", Default=false}):OnChanged(function(v)
     F.AutoChristmas=v
