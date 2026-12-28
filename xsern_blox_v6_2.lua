@@ -72,9 +72,9 @@ local logCache, uiLogBuffer, logFrame = {}, {}, nil
 -- LOG GATE: nothing is logged during script start, and afterwards only while at least one feature is ON
 -- (or for 15 s after pressing a menu button). Errors ("ERR ...") always pass. Debug tab: "Verbose" overrides.
 X.ActiveFlags = {"AutoFarmLevel","AutoMastery","CitizenFarm","BartiloFarm","AutoFarmMaterial","AutoBoss","AutoLeviathanOnly",
-    "AutoFrozenDim","AutoRetrieveHeart","AutoPrehistoricIsland","AutoKitsuneIsland","AutoSeaEvent","Raid_Dark","AutoLair","AutoChristmas",
+    "AutoFrozenDim","AutoRetrieveHeart","AutoSeaEvent","Raid_Dark","AutoChristmas",
     "AutoFruitSniper","AutoRainWait","AutoDraco","AutoElite","AutoStats","AutoBuyHaki","AutoSecretLevels","AutoProspector","AutoM1SeaBeast",
-    "KillAura","SlowPunch","Fly","PlayerNoclip","ESPMaster","AntiAFK","AutoDodge","BoatNoclip"}
+    "KillAura","SlowPunch","Fly","PlayerNoclip","ESPMaster","AntiAFK","AutoDodge"}
 X.anyOn = function()
     local F0 = X.Flags
     for _, k in X.ActiveFlags do if F0[k] then return true end end
@@ -355,6 +355,11 @@ local function calcSpeed(d, cap)
     return math.min(cap, 200)  -- hard cap at 200, user confirmed safe
 end
 local function tween(target, speedCap, high)
+    if X.ModeFlags and (X._manualUntil or 0) < tick() and not F.Fly then
+        local any = false
+        if F.MasterToggle then for _, k in X.ModeFlags do if F[k] then any = true; break end end end
+        if not any and not F.KillAura and not F.SlowPunch and not F.AutoM1SeaBeast then return nil end
+    end
     local _, r, h = waitChar()
     if not r then return nil end
     if typeof(target) == "CFrame" then target = target.Position end
@@ -848,6 +853,19 @@ end  -- autoBossTick
 end  -- do block (Bosses)
 
 --==[ SEA EVENTS - uses workspace.SeaEvents folder + SeaBeasts ]==--
+-- SEA SURFACE (VERIFIED: Modules/Boats/CannonAmmo.SEA_SURFACE, used by AimLine.lua); fallback = WaterBase-Plane top
+X.seaY = function()
+    if X._seaY then return X._seaY end
+    local ok, ca = pcall(function() return require(RS.Modules.Boats.CannonAmmo) end)
+    if ok and type(ca) == "table" and type(ca.SEA_SURFACE) == "number" then X._seaY = ca.SEA_SURFACE; return X._seaY end
+    local wb = workspace:FindFirstChild("Map") and workspace.Map:FindFirstChild("WaterBase-Plane")
+    return wb and (wb.Position.Y + wb.Size.Y / 2) or 0
+end
+-- clamp a sea-fight position so the player never goes under water (Terrorshark/sharks dive)
+X.aboveWater = function(pos)
+    local minY = X.seaY() + (S.SeaHoverHeight or 14)
+    return Vector3.new(pos.X, math.max(pos.Y, minY), pos.Z)
+end
 -- U31 sea beast (redesigned): structure not in dump (folder empty) -> accept every layout + log it once
 local function sbHealth(v)
     local h = v:FindFirstChild("Health")
@@ -1121,7 +1139,7 @@ local function seaBeastM1(sb)
     local lock = RunService.Heartbeat:Connect(function()
         local _, r2, h2 = getChar()
         if r2 and sb and sb.Parent and root.Parent then
-            r2.CFrame = CFrame.new(root.Position + offset)
+            r2.CFrame = CFrame.new(X.aboveWater(root.Position + offset))
             r2.AssemblyLinearVelocity = Vector3.new()
         end
         if h2 then h2.PlatformStand = true end
@@ -1984,7 +2002,6 @@ local function startBoatBoost()
             return
         end
         -- C) noclip watchers
-        if F.BoatNoclip then noclipBoat(b, true) end
         -- B) stats patching for speed override
         if F.BoatBoost then hookStatsForBoat() end
         -- deep debug: log boat state every logInterval
@@ -2311,6 +2328,17 @@ local function autoSeaEvent()
                 if n:find("shark") and not n:find("terror") and v:FindFirstChild("Humanoid") and v.Humanoid.Health > 0 and dist(v:FindFirstChild("HumanoidRootPart")) < 2500 then return v end
             end end},
         {F.SeaEvt_Piranha, function() return findEnemyContains("Piranha") end},
+        {F.SeaEvt_PirateShip, function()  -- Ship Raid: crew on enemy boats (seen in game: "Pirate Helmsman [Lv. 2000]", "Pirate Gunner …")
+            local best, bd
+            for _, v in safeEnemies() do
+                local n = v.Name
+                local r0 = v:FindFirstChild("HumanoidRootPart"); local h0 = v:FindFirstChild("Humanoid")
+                if r0 and h0 and h0.Health > 0 and (n:find("Helmsman") or n:find("^Pirate ")) then
+                    local d = dist(r0)
+                    if d < 2500 and (not bd or d < bd) then best, bd = v, d end
+                end
+            end
+            return best end},
         {F.SeaEvt_Ghost,   function()  -- ShipRaid: crew of haunted/raid ships are Enemies near us
             for _, v in safeEnemies() do
                 local n = v.Name:lower()
@@ -2331,7 +2359,7 @@ local function autoSeaEvent()
                     task.wait(0.5)
                     seaBeastM1(target)
                 elseif target:FindFirstChild("HumanoidRootPart") then
-                    tween(target.HumanoidRootPart.Position + Vector3.new(0, S.SeaHoverHeight or 14, 6), S.TweenSpeed or 170)
+                    tween(X.aboveWater(target.HumanoidRootPart.Position + Vector3.new(0, S.SeaHoverHeight or 14, 6)), S.TweenSpeed or 170)
                     if dist(target.HumanoidRootPart) <= 60 then if (F.SeaWeapon or "All") ~= "All" then equipByTooltip(F.SeaWeapon) end; attackNearby(200, "native") end
                 else
                     tpToSeaBeast(target)
@@ -2609,7 +2637,7 @@ local function attackAllLeviathanParts()
     if not target then return false end
     if not X._leviHooked then X._leviHooked = true; U.sendHook("Leviathan", "engaging " .. target.model.Name, 10181046) end
     dbg("levi","engaging " .. target.model.Name .. " (HP " .. math.floor(target.hum.Health) .. ")", true)
-    tween(target.hrp.Position + Vector3.new(0, 25, 10), S.TweenSpeed or 170)
+    tween(X.aboveWater(target.hrp.Position + Vector3.new(0, 25, 10)), S.TweenSpeed or 170)
     if dist(target.hrp) <= 100 then
         equipByTooltip(F.RaidWeapon or "Melee")
         attackNearby(300, "native")
@@ -4048,7 +4076,7 @@ end
 
 --==[ MODE WATCHER: cancel travel when the active mode changes or is turned off ]==--
 X.ModeFlags = {"AutoFarmLevel","AutoMastery","CitizenFarm","BartiloFarm","AutoFarmMaterial","AutoBoss","AutoLeviathanOnly","AutoFrozenDim",
-    "AutoRetrieveHeart","AutoPrehistoricIsland","AutoKitsuneIsland","AutoSeaEvent","Raid_Dark","AutoLair","AutoChristmas","AutoFruitSniper",
+    "AutoRetrieveHeart","AutoSeaEvent","Raid_Dark","AutoChristmas","AutoFruitSniper",
     "AutoRainWait","AutoDraco","AutoElite"}
 trackThread(task.spawn(function()
     local last = ""
@@ -4091,11 +4119,8 @@ trackThread(task.spawn(function()
         elseif F.AutoLeviathanOnly then safe("levi", autoLeviathan)
         elseif F.AutoFrozenDim then safe("frozen", autoFrozenDim)
         elseif F.AutoRetrieveHeart then safe("heart", autoRetrieveHeart)
-        elseif F.AutoPrehistoricIsland then safe("prehistoric", autoPrehistoricIsland)
-        elseif F.AutoKitsuneIsland then safe("bluemoon", autoBlueMoon)
         elseif F.AutoSeaEvent then safe("sea", autoSeaEvent)
         elseif F.Raid_Dark then safe("raid", autoDarkRaid)
-        elseif F.AutoLair then safe("lair", autoLair)
         elseif F.AutoChristmas then safe("xmas", autoChristmas)
         elseif F.AutoFruitSniper then safe("fruit", snipeFruit, F.FruitTarget or "any")
         elseif F.AutoRainWait then if isRaining() then safe("fruit", snipeFruit, "any") end
@@ -4565,9 +4590,8 @@ local Tabs = {
     Mastery   = Window:AddTab({Title="Mastery", Icon="target"}),
     Bosses    = Window:AddTab({Title="Bosses", Icon="skull"}),
     Sea       = Window:AddTab({Title="Sea Events", Icon="waves"}),
-    HighLevel = Window:AddTab({Title="High Level", Icon="crown"}),
+    HighLevel = Window:AddTab({Title="Leviathan", Icon="crown"}),
     Raids     = Window:AddTab({Title="Raids", Icon="flame"}),
-    Lairs     = Window:AddTab({Title="Lairs (U31)", Icon="castle"}),
     Christmas = Window:AddTab({Title="Christmas", Icon="gift"}),
     Fruits    = Window:AddTab({Title="Fruits", Icon="apple"}),
     Melee     = Window:AddTab({Title="Fighting Style", Icon="hand"}),
@@ -4933,6 +4957,7 @@ Tabs.Sea:AddToggle("SeaEvt_Beast2",{Title="Sea Beast II (mid tier)", Default=fal
 Tabs.Sea:AddToggle("SeaEvt_Beast3",{Title="Sea Beast III (high tier)", Default=false}):OnChanged(function(v) F.SeaEvt_Beast3=v end); F.SeaEvt_Beast3=true
 Tabs.Sea:AddToggle("SeaEvt_Terror",{Title="Terror Shark", Default=false}):OnChanged(function(v) F.SeaEvt_Terror=v end)
 Tabs.Sea:AddToggle("SeaEvt_Ghost",{Title="Ghost / Haunted Ship (Ship Raid crew)", Default=false}):OnChanged(function(v) F.SeaEvt_Ghost=v end)
+Tabs.Sea:AddToggle("SeaEvt_PirateShip",{Title="Pirate Ships (Ship Raid boats)", Default=false}):OnChanged(function(v) F.SeaEvt_PirateShip=v end)
 Tabs.Sea:AddToggle("SeaEvt_Shark",{Title="Sharks", Default=false}):OnChanged(function(v) F.SeaEvt_Shark=v end)
 Tabs.Sea:AddToggle("SeaEvt_Piranha",{Title="Piranhas", Default=false}):OnChanged(function(v) F.SeaEvt_Piranha=v end)
 Tabs.Sea:AddDropdown("SeaWeapon",{Title="Sea fight weapon (All = skills of all 4)", Values={"All","Melee","Blox Fruit","Sword","Gun"}, Default="All", Multi=false}):OnChanged(function(v) F.SeaWeapon=v end); F.SeaWeapon="All"
@@ -4952,11 +4977,6 @@ Tabs.Sea:AddButton({Title="Scan Available Boats", Callback=function()
     Fluent:Notify({Title="Available Boats", Content=msg, Duration=8})
 end})
 -- Movement mode: wasd = legit drive (events spawn), tween_debug = old CFrame hack (events DO NOT spawn)
-Tabs.Sea:AddToggle("BoatNoclip",{Title="Boat Noclip (EXPERIMENTAL — can drop you through deck)", Default=false}):OnChanged(function(v)
-    F.BoatNoclip=v
-    if v then startBoatBoost() end  -- the same loop handles noclip
-end); F.BoatNoclip=false
--- start the loop immediately if noclip is on by default
 startBoatBoost()  -- installs Input hook (needed for WASD auto-steer); noclip only if toggled
 Tabs.Sea:AddDropdown("SeaLevel",{Title="Sea Level (1=safe shore, 6=Leviathan zone)", Values={"1","2","3","4","5","6"}, Default="3", Multi=false}):OnChanged(function(v)
     F.SeaLevel=tonumber(v)
@@ -5065,21 +5085,14 @@ trackThread(task.spawn(function()
 end))
 
 ----[ HIGH LEVEL (Sea 6+ rare spawns) ]----
-Tabs.HighLevel:AddToggle("SeaEvt_Leviathan",{Title="Hunt Leviathan", Default=false}):OnChanged(function(v) F.SeaEvt_Leviathan=v end)
-Tabs.HighLevel:AddToggle("SeaEvt_Prehistoric",{Title="Hunt Prehistoric Sea Beast", Default=false}):OnChanged(function(v) F.SeaEvt_Prehistoric=v end)
-Tabs.HighLevel:AddToggle("SeaEvt_KitsuneFruit",{Title="Snipe Kitsune Fruit", Default=false}):OnChanged(function(v) F.SeaEvt_KitsuneFruit=v end)
-Tabs.HighLevel:AddToggle("SeaEvt_ElderKitsune",{Title="Hunt Elder Kitsune", Default=false}):OnChanged(function(v) F.SeaEvt_ElderKitsune=v end)
-Tabs.HighLevel:AddToggle("SeaEvt_CursedPirate",{Title="Hunt Cursed Pirate", Default=false}):OnChanged(function(v) F.SeaEvt_CursedPirate=v end)
-Tabs.HighLevel:AddToggle("SeaEvt_Frozen",{Title="Hunt Frozen/Frost event", Default=false}):OnChanged(function(v) F.SeaEvt_Frozen=v end)
-Tabs.HighLevel:AddToggle("SeaEvt_HighLevel",{Title="Patrol Sea 6 rough waters", Default=false}):OnChanged(function(v) F.SeaEvt_HighLevel=v end)
-
-----[ DEDICATED HUNTS ]----
+----[ LEVIATHAN ]----
+Tabs.HighLevel:AddParagraph({Title="Leviathan", Content="Sails WASD to the ???? zone, talks to the Spy / Frozen Watcher, fights the Leviathan and brings the heart back. Spy/gate/harpoon remotes are unverified: watch the trace log."})
 Tabs.HighLevel:AddToggle("AutoLeviathanOnly",{Title="Auto Leviathan ONLY (buy boat, hunt Levi, nothing else)", Default=false}):OnChanged(function(v)
     F.AutoLeviathanOnly=v
     if v then
         F.AutoSeaEvent=false F.AutoFrozenDim=false F.AutoRetrieveHeart=false
         F.AutoFarmLevel=false F.AutoBoss=false F.Raid_Dark=false F.AutoChristmas=false
-        F.AutoPrehistoricIsland=false F.AutoKitsuneIsland=false
+       
         X._lastBoat=nil; startSitLock(); startGodMode()
     else
         stopAllSailMode()
@@ -5090,7 +5103,7 @@ Tabs.HighLevel:AddToggle("AutoFrozenDim",{Title="Auto Frozen Dimension finder (s
     if v then
         F.AutoSeaEvent=false F.AutoLeviathanOnly=false F.AutoRetrieveHeart=false
         F.AutoFarmLevel=false F.AutoBoss=false F.Raid_Dark=false F.AutoChristmas=false
-        F.AutoPrehistoricIsland=false F.AutoKitsuneIsland=false
+       
         X._lastBoat=nil; startSitLock(); startGodMode()
     else
         stopAllSailMode()
@@ -5101,7 +5114,7 @@ Tabs.HighLevel:AddToggle("AutoRetrieveHeart",{Title="Auto Retrieve Leviathan Hea
     if v then
         F.AutoSeaEvent=false F.AutoLeviathanOnly=false F.AutoFrozenDim=false
         F.AutoFarmLevel=false F.AutoBoss=false F.Raid_Dark=false F.AutoChristmas=false
-        F.AutoPrehistoricIsland=false F.AutoKitsuneIsland=false
+       
         X._heartHarpooned = false
         X._lastBoat=nil; startSitLock(); startGodMode()
     else
@@ -5114,27 +5127,6 @@ Tabs.HighLevel:AddToggle("Levi_BribeSpy",{Title="Bribe The Spy (auto-advance clu
     X._leviClueStage = nil  -- recheck
 end)
 -- VERIFIED Prehistoric Island (PrehistoricIslandClient.lua dump) — needs participant attribute
-Tabs.HighLevel:AddToggle("AutoPrehistoricIsland",{Title="Auto Prehistoric Island (collect Dragon Eggs)", Default=false}):OnChanged(function(v)
-    F.AutoPrehistoricIsland=v
-    if v then
-        F.AutoSeaEvent=false F.AutoLeviathanOnly=false F.AutoFrozenDim=false F.AutoRetrieveHeart=false
-        F.AutoFarmLevel=false F.AutoBoss=false F.Raid_Dark=false F.AutoChristmas=false F.AutoKitsuneIsland=false
-        X._lastBoat=nil; startSitLock(); startGodMode()
-    else
-        stopAllSailMode()
-    end
-end)
--- VERIFIED Blue Moon / Kitsune (BlueMoonClient.lua dump) — needs Lighting.IsBlueMoon
-Tabs.HighLevel:AddToggle("AutoKitsuneIsland",{Title="Auto Blue Moon (collect Blue Embers → Kitsune Fruit)", Default=false}):OnChanged(function(v)
-    F.AutoKitsuneIsland=v
-    if v then
-        F.AutoSeaEvent=false F.AutoLeviathanOnly=false F.AutoFrozenDim=false F.AutoRetrieveHeart=false
-        F.AutoFarmLevel=false F.AutoBoss=false F.Raid_Dark=false F.AutoChristmas=false F.AutoPrehistoricIsland=false
-        X._lastBoat=nil; startSitLock(); startGodMode()
-    else
-        stopAllSailMode()
-    end
-end)
 Tabs.HighLevel:AddToggle("Levi_UseHarpoon",{Title="Fire Harpoon during Leviathan fight", Default=true}):OnChanged(function(v) F.Levi_UseHarpoon=v end); F.Levi_UseHarpoon=true
 Tabs.HighLevel:AddButton({Title="Check DangerLevel + Location", Callback=function()
     local dl = getDangerLevel()
@@ -5177,23 +5169,6 @@ Tabs.HighLevel:AddButton({Title="Repair My Boat (RefitBoat)", Callback=function(
     local ok = repairBoat()
     Fluent:Notify({Title="Repair", Content=ok and "repaired" or "failed", Duration=4})
 end})
-Tabs.HighLevel:AddButton({Title="Equip Volcanic Magnet", Callback=function()
-    local ok = equipVolcanicMagnet()
-    Fluent:Notify({Title="Magnet", Content=ok and "equipped from backpack" or "fired UseItem/EquipItem", Duration=4})
-end})
-Tabs.HighLevel:AddButton({Title="Scan High-Level Spawns", Callback=function()
-    local hits = {}
-    for cat, _ in pairs(HighLevelEvents) do
-        local saved = F[HighLevelEvents[cat].flag]
-        F[HighLevelEvents[cat].flag] = true
-        local t = findHighLevelTarget()
-        F[HighLevelEvents[cat].flag] = saved
-        if t then table.insert(hits, cat .. ":" .. t.Name) end
-    end
-    if #hits == 0 then hits = {"nothing high-level in view"} end
-    Fluent:Notify({Title="High Level Scan", Content=table.concat(hits, " | "), Duration=6})
-end})
-
 ----[ RAIDS ]----
 Tabs.Raids:AddToggle("Raid_Dark",{Title="Auto Raid", Default=false}):OnChanged(function(v)
     F.Raid_Dark=v
@@ -5201,18 +5176,6 @@ Tabs.Raids:AddToggle("Raid_Dark",{Title="Auto Raid", Default=false}):OnChanged(f
 end)
 Tabs.Raids:AddDropdown("RaidWeapon",{Title="Raid Weapon (LOCKED)", Values={"Melee","Sword"}, Default="Melee", Multi=false}):OnChanged(function(v) F.RaidWeapon=v end); F.RaidWeapon="Melee"
 Tabs.Raids:AddSlider("RaidPunchDelay",{Title="Raid/Sea-Beast Punch Delay (ms)", Default=15, Min=1, Max=200, Rounding=0}):OnChanged(function(v) S.RaidPunchDelay=v/1000 end); S.RaidPunchDelay=0.015
-
-----[ LAIRS (Update 31) ]----
-Tabs.Lairs:AddParagraph({Title="Cave Lairs", Content="walks to nearest CaveGate, waits for server gate view, fires Enter, clears enemies inside. Gate must be streamed in."})
-Tabs.Lairs:AddToggle("AutoLair",{Title="Auto Lair", Default=false}):OnChanged(function(v)
-    F.AutoLair=v
-    if v then F.AutoFarmLevel=false F.AutoFarmMaterial=false F.AutoBoss=false F.AutoSeaEvent=false F.Raid_Dark=false F.AutoChristmas=false F.CitizenFarm=false F.BartiloFarm=false end
-end)
-Tabs.Lairs:AddToggle("Lair_AutoLeave",{Title="Leave when server offers exit", Default=true}):OnChanged(function(v) F.Lair_AutoLeave=v end); F.Lair_AutoLeave=true
-Tabs.Lairs:AddButton({Title="Lair Status", Callback=function()
-    local msg = X.LairInfo and X.LairInfo() or "lair module not loaded"
-    dbg("lair", msg, true); Fluent:Notify({Title="Lair", Content=msg, Duration=6})
-end})
 
 ----[ CHRISTMAS - all based on recon-found remotes ]----
 Tabs.Christmas:AddToggle("Xmas_SecretSanta",{Title="Secret Santa quests (VERIFIED U31, elf quest automated)", Default=true}):OnChanged(function(v) F.Xmas_SecretSanta=v end); F.Xmas_SecretSanta=true
@@ -5529,7 +5492,7 @@ end))
 
 Window:SelectTab(1)
 task.delay(2, function() X.Ready = true end)
-Fluent:Notify({Title="xSerndev v6.2", Content="Update 31 build (Lairs + Secret Santa)", Duration=5})
+Fluent:Notify({Title="xSerndev v6.5", Content="Update 31 build", Duration=5})
 if F.AntiAFK then U.enableAntiAFK() end
 dbg("init", "xSerndev v6.5 ready | level " .. LP.Data.Level.Value .. " | sea " .. World.Current(), true)
 
