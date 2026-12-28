@@ -6013,6 +6013,35 @@ Tabs.Main:AddToggle("AutoDodge",{Title="Auto Dodge", Default=false}):OnChanged(f
 Tabs.Main:AddToggle("AutoObservation",{Title="Auto Observation haki (E, re-enables after it breaks)", Default=false}):OnChanged(function(v) F.AutoObservation=v end)
 Tabs.Main:AddToggle("AutoRaceV3",{Title="Auto V3 race ability (T) in fights: sea events, farm, bosses", Default=false}):OnChanged(function(v) F.AutoRaceV3=v end)
 Tabs.Main:AddToggle("AutoRaceV4",{Title="Auto V4 transform (Y) when the race bar is full", Default=false}):OnChanged(function(v) F.AutoRaceV4=v end)
+-- INFINITE ZOOM: Player.CameraMaxZoomDistance is what the default camera scripts clamp the scroll zoom to.
+-- The game can set it back (respawn / its own scripts), so a change listener re-applies it while the toggle is on;
+-- turning it off restores the value the game had.
+do
+    local ZOOM = 100000
+    local origMax, conn
+    local function apply()
+        if LP.CameraMaxZoomDistance ~= ZOOM then
+            pcall(function() LP.CameraMaxZoomDistance = ZOOM end)
+        end
+    end
+    Tabs.Main:AddToggle("InfiniteZoom",{Title="Infinite camera zoom", Default=false}):OnChanged(function(v)
+        F.InfiniteZoom = v
+        if v then
+            if not origMax then origMax = LP.CameraMaxZoomDistance end
+            apply()
+            if not conn then
+                conn = trackConn(LP:GetPropertyChangedSignal("CameraMaxZoomDistance"):Connect(function()
+                    if F.InfiniteZoom and not X.Killed then task.defer(apply) end
+                end))
+            end
+            dbg("main", "infinite zoom ON (max zoom " .. ZOOM .. ", was " .. tostring(origMax) .. ")", true)
+        else
+            if conn then pcall(function() conn:Disconnect() end); conn = nil end
+            if origMax then pcall(function() LP.CameraMaxZoomDistance = origMax end) end
+            dbg("main", "infinite zoom OFF (max zoom back to " .. tostring(origMax) .. ")", true)
+        end
+    end)
+end
 Tabs.Main:AddToggle("AutoStats",{Title="Auto Stats (1x per second)", Default=false}):OnChanged(function(v) F.AutoStats=v end)
 Tabs.Main:AddToggle("AutoBuyHaki",{Title="Auto Buy Haki (every 30s, unverified tags)", Default=false}):OnChanged(function(v) F.AutoBuyHaki=v end)
 Tabs.Main:AddDropdown("StatPriority",{Title="Stat Priority", Values={"Melee","Sword","Gun","Fruit","Balanced"}, Default="Melee", Multi=false}):OnChanged(function(v) F.StatPriority=v end); F.StatPriority="Melee"
