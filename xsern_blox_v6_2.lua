@@ -162,7 +162,7 @@ X.CF = function(cmd, ...)
 end
 X.FS = function(remote, ...)
     if not remote then dbg("trace", "FireServer on MISSING remote (nil)", true); return end
-    return traceCall("Fire", remote.Name, function(...) return X.FS(remote, ...) end, ...)
+    return traceCall("Fire", remote.Name, function(...) return remote:FireServer(...) end, ...)
 end
 X.IS = function(remote, ...)
     if not remote then dbg("trace", "InvokeServer on MISSING remote (nil)", true); return end
@@ -5358,16 +5358,6 @@ Tabs.Christmas:AddButton({Title="Scan Entities", Callback=function()
     if #msg == 0 then msg = {"nothing here - travel"} end
     dbg("xmas", table.concat(msg, " | "), true)
     Fluent:Notify({Title="Xmas", Content=table.concat(msg, " | "), Duration=6})
-end})
-Tabs.Christmas:AddButton({Title="Sweep All Gifts Nearby (50)", Callback=function()
-    task.spawn(function()
-        for i=1,50 do
-            local g = U.findGiftBox() or U.findGiftSack()
-            if not g then break end
-            U.collectGift(g)
-            task.wait(0.2)
-        end
-    end)
 end})
 
 ----[ FRUITS ]----
