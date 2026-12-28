@@ -4025,6 +4025,29 @@ do
     end
 end
 
+--==[ MODE WATCHER: cancel travel when the active mode changes or is turned off ]==--
+X.ModeFlags = {"AutoFarmLevel","AutoMastery","CitizenFarm","BartiloFarm","AutoFarmMaterial","AutoBoss","AutoLeviathanOnly","AutoFrozenDim",
+    "AutoRetrieveHeart","AutoPrehistoricIsland","AutoKitsuneIsland","AutoSeaEvent","Raid_Dark","AutoLair","AutoChristmas","AutoFruitSniper",
+    "AutoRainWait","AutoDraco","AutoElite"}
+trackThread(task.spawn(function()
+    local last = ""
+    while not X.Killed do
+        task.wait(0.15)
+        local mode = ""
+        if F.MasterToggle then
+            for _, k in X.ModeFlags do if F[k] then mode = k; break end end
+        end
+        if mode ~= last then
+            if last ~= "" then
+                stopTween()
+                pcall(function() getgenv().xSern_WASDMacro.clearTarget() end)
+                dbg("mode", "mode " .. last .. " -> " .. (mode == "" and "none" or mode) .. ": travel cancelled", true)
+            end
+            last = mode
+        end
+    end
+end))
+
 --==[ MAIN LOOP ]==--
 trackThread(task.spawn(function()
     dbg("init","main loop armed", true)
@@ -4231,6 +4254,20 @@ local Fluent = (function()
         return l
     end
 
+    local function seg(parent, cx, cy, len, rot, th, color, z)
+        return new("Frame", {BackgroundColor3 = color, BorderSizePixel = 0, AnchorPoint = Vector2.new(0.5, 0.5),
+            Position = UDim2.fromOffset(cx, cy), Size = UDim2.fromOffset(len, th or 2), Rotation = rot, ZIndex = z or 1, Parent = parent})
+    end
+    local function drawX(parent, size, color, z)
+        local c = size / 2
+        return {seg(parent, c, c, size * 1.1, 45, 2, color, z), seg(parent, c, c, size * 1.1, -45, 2, color, z)}
+    end
+    local function drawCheck(parent, color, z)   -- for a 12 px box
+        return {seg(parent, 3.9, 7.1, 4.6, 45, 2, color, z), seg(parent, 7.6, 5.9, 7.4, -50, 2, color, z)}
+    end
+    local function drawChevron(parent, color, z) -- 10 x 6 area
+        return {seg(parent, 3, 3, 5, 40, 1.6, color, z), seg(parent, 6.6, 3, 5, -40, 1.6, color, z)}
+    end
     local Lib = {Options = {}, _conns = {}}
     local guiParent = (gethui and gethui()) or game:GetService("CoreGui")
 
@@ -4266,7 +4303,7 @@ local Fluent = (function()
         new("Frame", {BackgroundColor3 = C.line, BorderSizePixel = 0, Position = UDim2.new(0, 120, 0, 2), Size = UDim2.new(0, 1, 1, -2), Parent = main})
         local head = label(cfg.Title or "xSerndev", 13, C.text, FONT_B, {Parent = side, Size = UDim2.new(1, 0, 0, 22), LayoutOrder = -2})
         new("UIPadding", {PaddingLeft = UDim.new(0, 14), Parent = head})
-        local subt = label((tostring(cfg.SubTitle or ""):gsub("^|%s*", "")), 10, C.muted, FONT, {Parent = side, Size = UDim2.new(1, 0, 0, 18), LayoutOrder = -1, TextTruncate = Enum.TextTruncate.AtEnd})
+        local subt = label((tostring(cfg.SubTitle or ""):gsub("^|%s*", ""):gsub("|", "-")), 10, C.muted, FONT, {Parent = side, Size = UDim2.new(1, 0, 0, 18), LayoutOrder = -1, TextTruncate = Enum.TextTruncate.AtEnd})
         new("UIPadding", {PaddingLeft = UDim.new(0, 14), Parent = subt})
         local pages = new("Frame", {BackgroundTransparency = 1, Position = UDim2.fromOffset(121, 2), Size = UDim2.new(1, -121, 1, -2), Parent = main})
 
@@ -4290,14 +4327,16 @@ local Fluent = (function()
 
         -- top-centre X tab: always there, toggles the window (highlighted while the menu is hidden)
         local xtab = new("TextButton", {Name = "Toggle", AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0, 0), Size = UDim2.fromOffset(44, 26),
-            BackgroundColor3 = C.bg, BorderSizePixel = 0, Text = "✕", TextColor3 = C.accent, TextSize = 14, Font = FONT_B, AutoButtonColor = false, Parent = gui})
+            BackgroundColor3 = C.bg, BorderSizePixel = 0, Text = "", AutoButtonColor = false, ZIndex = 100, Parent = gui})
         stroke(xtab)
-        local xline = new("Frame", {BackgroundColor3 = C.accent, BorderSizePixel = 0, Position = UDim2.new(0, 0, 1, -2), Size = UDim2.new(1, 0, 0, 2), Parent = xtab})
+        local xline = new("Frame", {BackgroundColor3 = C.accent, BorderSizePixel = 0, Position = UDim2.new(0, 0, 1, -2), Size = UDim2.new(1, 0, 0, 2), ZIndex = 101, Parent = xtab})
+        local xicon = new("Frame", {BackgroundTransparency = 1, AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(0.5, 0, 0.5, -1), Size = UDim2.fromOffset(10, 10), ZIndex = 101, Parent = xtab})
+        local xsegs = drawX(xicon, 10, C.accent, 102)
         local Window = {Tabs = {}, _gui = gui}
         local function setVisible(v)
             main.Visible = v
             xline.Visible = not v
-            xtab.TextColor3 = v and C.muted or C.accent
+            for _, sg in xsegs do sg.BackgroundColor3 = v and C.muted or C.accent end
         end
         Window.Toggle = function() setVisible(not main.Visible) end
         xtab.MouseButton1Click:Connect(Window.Toggle)
@@ -4345,11 +4384,11 @@ local Fluent = (function()
 
             function tab:AddParagraph(p)
                 local f = row(0); f.AutomaticSize = Enum.AutomaticSize.Y
-                new("UIListLayout", {Padding = UDim.new(0, 2), Parent = f})
+                new("UIListLayout", {Padding = UDim.new(0, 2), SortOrder = Enum.SortOrder.LayoutOrder, Parent = f})
                 new("UIPadding", {PaddingTop = UDim.new(0, n > 1 and 8 or 0), Parent = f})
-                local t = label(p.Title or "", 12, C.text, FONT_B, {Parent = f, Name = "Title"})
-                new("Frame", {BackgroundColor3 = C.line, BorderSizePixel = 0, Size = UDim2.new(1, 0, 0, 1), Parent = f})
-                local c = label(p.Content or "", 11, C.muted, FONT, {Parent = f, Name = "Content", TextWrapped = true,
+                local t = label(p.Title or "", 12, C.text, FONT_B, {Parent = f, Name = "Title", LayoutOrder = 1})
+                new("Frame", {BackgroundColor3 = C.line, BorderSizePixel = 0, Size = UDim2.new(1, 0, 0, 1), LayoutOrder = 2, Parent = f})
+                local c = label(p.Content or "", 11, C.muted, FONT, {Parent = f, Name = "Content", TextWrapped = true, LayoutOrder = 3,
                     AutomaticSize = Enum.AutomaticSize.Y, Size = UDim2.new(1, 0, 0, 0), Visible = (p.Content or "") ~= ""})
                 local o = {Instance = f}
                 function o:SetDesc(s) c.Text = s; c.Visible = s ~= "" end
@@ -4374,10 +4413,13 @@ local Fluent = (function()
                 local hit = new("TextButton", {BackgroundTransparency = 1, Size = UDim2.new(1, 0, 1, 0), Text = "", Parent = f})
                 local bx = new("Frame", {BackgroundColor3 = C.box, BorderSizePixel = 0, AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 0, 0.5, 0), Size = UDim2.fromOffset(12, 12), Parent = f})
                 local bs = stroke(bx)
+                local ck = new("Frame", {BackgroundTransparency = 1, Size = UDim2.fromOffset(12, 12), Parent = bx})
+                drawCheck(ck, Color3.new(1, 1, 1), 3)
                 label(t.Title or id, 12, C.sub, FONT, {Parent = f, Size = UDim2.new(1, -22, 1, 0), Position = UDim2.fromOffset(22, 0), TextTruncate = Enum.TextTruncate.AtEnd})
                 local function paint()
                     bx.BackgroundColor3 = o.Value and C.accent or C.box
                     bs.Color = o.Value and C.accent or Color3.fromRGB(58, 58, 58)
+                    ck.Visible = o.Value
                 end
                 function o:SetValue(v) o.Value = v == true; paint(); if o._cb then task.spawn(o._cb, o.Value) end end
                 function o:OnChanged(fn) o._cb = fn; task.spawn(fn, o.Value); return o end
@@ -4427,7 +4469,8 @@ local Fluent = (function()
                     Size = UDim2.fromOffset(160, 20), Text = "", AutoButtonColor = false, Parent = f})
                 stroke(btn)
                 local cur = label("", 11, C.text, FONT, {Parent = btn, Size = UDim2.new(1, -24, 1, 0), Position = UDim2.fromOffset(6, 0), TextTruncate = Enum.TextTruncate.AtEnd})
-                label("▾", 11, C.muted, FONT, {Parent = btn, Size = UDim2.new(0, 14, 1, 0), Position = UDim2.new(1, -16, 0, 0)})
+                local chev = new("Frame", {BackgroundTransparency = 1, AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(1, -16, 0.5, 0), Size = UDim2.fromOffset(10, 6), Parent = btn})
+                drawChevron(chev, C.muted)
                 local list
                 local function close() if list then list:Destroy(); list = nil end end
                 local function paint() cur.Text = o.Value ~= nil and tostring(o.Value) or "—" end
