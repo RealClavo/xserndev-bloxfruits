@@ -3378,9 +3378,9 @@ X.crewPunch = function(target)
     local hum = target:FindFirstChildOfClass("Humanoid"); local tr = target:FindFirstChild("HumanoidRootPart")
     if not hum or not tr or hum.Health <= 0 then return end
     local function hoverPos()
-        local p = tr.Position + Vector3.new(0, S.CrewHoverHeight or 30, 0)
+        local p = tr.Position + Vector3.new(0, S.CrewHoverHeight or 50, 0)
         local floor = X.seaY() + 4
-        local ceil = X.seaY() + 120  -- decks are never higher; stops any chase-climb loop
+        local ceil = X.seaY() + 170  -- deck height + the 100-stud max hover; still stops any chase-climb loop
         return Vector3.new(p.X, math.clamp(p.Y, floor, ceil), p.Z)
     end
     local _, r, h = getChar(); if not r or not h then return end
@@ -6717,7 +6717,7 @@ Tabs.Sea:AddToggle("SeaUseSkills",{Title="Use skills at sea (only the keys ticke
 Tabs.Sea:AddDropdown("SeaSkillKeys",{Title="Sea skill keys (untick transform moves)", Values={"Z","X","C","V","F"}, Multi=true, Default={}}):OnChanged(function(set)
     for _, k in {"Z", "X", "C", "V", "F"} do F["SeaKey_" .. k] = set and set[k] == true end
 end)
-Tabs.Sea:AddSlider("CrewHoverHeight",{Title="Ship crew: hover height above crew", Default=30, Min=3, Max=40, Rounding=0}):OnChanged(function(v) S.CrewHoverHeight=v end); S.CrewHoverHeight=30
+Tabs.Sea:AddSlider("CrewHoverHeight",{Title="Ship crew: hover height above crew", Default=50, Min=3, Max=100, Rounding=0}):OnChanged(function(v) S.CrewHoverHeight=v end); S.CrewHoverHeight=50
 Tabs.Sea:AddSlider("ShipHoverHeight",{Title="Enemy ship: hover height above the hull", Default=35, Min=10, Max=120, Rounding=0}):OnChanged(function(v) S.ShipHoverHeight=v end); S.ShipHoverHeight=35
 Tabs.Sea:AddSlider("ShipPunchDelay",{Title="Enemy ship hit delay (ms)", Default=50, Min=10, Max=300, Rounding=0}):OnChanged(function(v) S.ShipPunchDelay=v/1000 end); S.ShipPunchDelay=0.05
 Tabs.Sea:AddSlider("CrewPunchDelay",{Title="Ship crew punch delay (ms)", Default=25, Min=10, Max=300, Rounding=0}):OnChanged(function(v) S.CrewPunchDelay=v/1000 end); S.CrewPunchDelay=0.025
