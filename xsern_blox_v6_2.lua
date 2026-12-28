@@ -3518,7 +3518,12 @@ X.shipPunch = function(ship)
         pcall(X._shipAtk.hit, root.Position)
         local hpNow = X.enemyShipHP(ship)
         if hpNow and lastHp and hpNow < lastHp then lastHp, lastDrop = hpNow, tick() end
-        if tick() - lastDrop > 12 then X.probe("seafight", "ship %s: no hull damage for 12 s (hp %s) - leaving it", ship.Name, tostring(hpNow)); break end
+        if tick() - lastDrop > 12 then
+            X._shipNoDamage = X._shipNoDamage or setmetatable({}, {__mode = "k"})
+            X._shipNoDamage[ship] = tick() + 60  -- crew entries take over for this ship
+            X.probe("seafight", "ship %s: no hull damage for 12 s (hp %s) - fighting its crew instead for 60 s", ship.Name, tostring(hpNow))
+            break
+        end
         -- crew respawned / still alive on deck: let the crew check take over
         task.wait(S.ShipPunchDelay or 0.05)
     end
@@ -3680,20 +3685,15 @@ local function autoSeaEvent()
         {F.SeaEvt_Shark,   function() return nearestEnemy(function(_, l) return l:find("shark") ~= nil and not l:find("terror") end) end},
         {F.SeaEvt_Piranha, function() return nearestEnemy(function(_, l) return l:find("piranha") ~= nil end) end},
         -- Ship Raid crew (seen in game: "Pirate Helmsman [Lv. 2000]", "Pirate Gunner …")
-        -- Gunners first: they are the ones shooting at you and the boat
-        {F.SeaEvt_PirateShip, kind = "crew", function() return crewLock("pirate", function()
-            return nearestEnemy(function(n) return n:find("Gunner") ~= nil end)
-                or nearestEnemy(function(n) return n:find("Helmsman") ~= nil or n:find("^Pirate ") ~= nil end)
-        end) end},
-        -- Ghost ship crew (seen in game: "Fish Crew Member [Lv. 2000]"); the hull itself is not a target
-        {F.SeaEvt_Ghost, kind = "crew", function() return crewLock("ghost", function() return nearestEnemy(function(_, l)
-            return (l:find("crew") or l:find("ghost") or l:find("haunt") or l:find("raider") or l:find("deckhand")) ~= nil end) end) end},
-        -- the ENEMY SHIPS themselves, after their crew (checked after the crew entries on purpose)
+        -- SHIP FIRST: sink the enemy ship itself - its crew dies with it (seen in game: one hull ~15 s instead of
+        -- killing every crew member while the gunners keep shooting). A hull that takes no damage is skipped for
+        -- 60 s and the crew entries below take over.
         {F.SeaEvt_PirateShip or F.SeaEvt_Ghost, kind = "ship", function()
             local bf = workspace:FindFirstChild("Boats")
             local best, bd
+            X._shipNoDamage = X._shipNoDamage or setmetatable({}, {__mode = "k"})
             for _, v in bf and bf:GetChildren() or {} do
-                if X.isEnemyShip(v) then
+                if X.isEnemyShip(v) and (X._shipNoDamage[v] or 0) < tick() then
                     local rt = X.shipRoot(v)
                     if rt and inRange(rt) then
                         local d = dist(rt)
@@ -3703,6 +3703,14 @@ local function autoSeaEvent()
             end
             return best
         end},
+        -- Gunners first: they are the ones shooting at you and the boat
+        {F.SeaEvt_PirateShip, kind = "crew", function() return crewLock("pirate", function()
+            return nearestEnemy(function(n) return n:find("Gunner") ~= nil end)
+                or nearestEnemy(function(n) return n:find("Helmsman") ~= nil or n:find("^Pirate ") ~= nil end)
+        end) end},
+        -- Ghost ship crew (seen in game: "Fish Crew Member [Lv. 2000]"); the hull itself is not a target
+        {F.SeaEvt_Ghost, kind = "crew", function() return crewLock("ghost", function() return nearestEnemy(function(_, l)
+            return (l:find("crew") or l:find("ghost") or l:find("haunt") or l:find("raider") or l:find("deckhand")) ~= nil end) end) end},
     }
     for _, c in checks do
         if c[1] then
