@@ -3357,9 +3357,8 @@ local function slowPunchTarget(target, maxWait)
     end)
     local punchDelay = S.RaidPunchDelay or 0.15
     X._raidAtk = X._raidAtk or getgenv().xSern_newAttacker("raid", {
-        -- same behaviour the raid punch always had (All rotation + M1), but on raid-only settings
-        weapon = function() return F.RaidAttackWeapon or "All" end, m1 = function() return F.RaidWeapon or "Melee" end,
-        skills = function() return F.RaidUseSkills ~= false end, gap = function() return S.SkillGap or 0.6 end})
+        -- raids: M1 only with the locked Raid Weapon (Melee or Sword), no skills
+        weapon = function() return F.RaidWeapon or "Melee" end, skills = function() return false end})
     local t1 = tick()
     while hum and hum.Health > 0 and (tick() - t1) < maxWait and not X.Killed do
         pcall(X._raidAtk.hit, hrp.Position)
@@ -5541,8 +5540,6 @@ Tabs.Raids:AddToggle("Raid_Dark",{Title="Auto Raid", Default=false}):OnChanged(f
     if v then F.AutoFarmLevel=false F.AutoFarmMaterial=false F.AutoBoss=false F.AutoSeaEvent=false F.AutoChristmas=false F.CitizenFarm=false F.BartiloFarm=false end
 end)
 Tabs.Raids:AddDropdown("RaidWeapon",{Title="Raid Weapon (LOCKED)", Values={"Melee","Sword"}, Default="Melee", Multi=false}):OnChanged(function(v) F.RaidWeapon=v end); F.RaidWeapon="Melee"
-Tabs.Raids:AddDropdown("RaidAttackWeapon",{Title="Raid attack (All = skills of all 4)", Values={"All","Melee","Blox Fruit","Sword","Gun"}, Default="All", Multi=false}):OnChanged(function(v) F.RaidAttackWeapon=v end); F.RaidAttackWeapon="All"
-Tabs.Raids:AddToggle("RaidUseSkills",{Title="Raid: use skills Z/X/C/V/F", Default=false}):OnChanged(function(v) F.RaidUseSkills=v end); F.RaidUseSkills=false
 Tabs.Raids:AddSlider("RaidPunchDelay",{Title="Raid Punch Delay (ms)", Default=15, Min=1, Max=200, Rounding=0}):OnChanged(function(v) S.RaidPunchDelay=v/1000 end); S.RaidPunchDelay=0.015
 
 ----[ CHRISTMAS - all based on recon-found remotes ]----
