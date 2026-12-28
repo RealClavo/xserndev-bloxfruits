@@ -4625,6 +4625,7 @@ Tabs.Combat:AddButton({Title="Buy All Haki", Callback=buyHaki})
 -- SLOW PUNCH = kill aura with configurable delay (1-50ms)
 Tabs.Combat:AddToggle("SlowPunch",{Title="Slow Punch (kill aura w/ delay)", Default=false}):OnChanged(function(v) F.SlowPunch=v end)
 Tabs.Combat:AddSlider("SlowPunchRange",{Title="Slow Punch Range (studs)", Default=50, Min=10, Max=500, Rounding=0}):OnChanged(function(v) S.SlowPunchRange=v end); S.SlowPunchRange=50
+Tabs.Combat:AddSlider("SlowPunchHeight",{Title="Slow Punch hover height (studs above enemy)", Default=12, Min=3, Max=40, Rounding=0}):OnChanged(function(v) S.SlowPunchHeight=v end); S.SlowPunchHeight=12
 Tabs.Combat:AddSlider("SlowPunchDelay",{Title="Slow Punch Delay (ms)", Default=25, Min=1, Max=50, Rounding=0}):OnChanged(function(v) S.SlowPunchDelay=v end); S.SlowPunchDelay=25
 -- Slow Punch loop — nearest enemy IN RANGE → hover above → punch with ms delay
 -- Uses same registerHit as Kill Aura (proven anti-cheat bypass)
@@ -4653,7 +4654,7 @@ trackThread(task.spawn(function()
                 if r and h and h.Health > 0 then
                     -- hover 5s above target, facing them
                     pcall(function()
-                        local hoverPos = thrp.Position + Vector3.new(0, 5, 0)
+                        local hoverPos = thrp.Position + Vector3.new(0, S.SlowPunchHeight or 12, 0)
                         r.CFrame = CFrame.lookAt(hoverPos, thrp.Position)
                         r.AssemblyLinearVelocity = Vector3.zero
                     end)
