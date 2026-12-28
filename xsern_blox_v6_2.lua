@@ -2193,8 +2193,8 @@ do
                 if h < bestH then bestH, bestI = h, i end
                 if i == goalI or h < 2 then found, status = i, "goal"; break end
                 if not goalIn and (gx <= 1 or gz <= 1 or gx >= G - 2 or gz >= G - 2) then found, status = i, "edge"; break end
-                if exp > 40000 then break end
-                if exp % 4000 == 0 then task.wait() end
+                if exp > 25000 then break end
+                if exp % 1000 == 0 then task.wait() end  -- ~8 ms chunks in game (log: 40k cells = 335 ms)
                 local g0 = gS[i]
                 for k = 1, 8 do
                     local nx, nz = gx + DX[k], gz + DZ[k]
@@ -2430,16 +2430,25 @@ local function hookInputModule()
                     local look = engine.CFrame.LookVector
                     -- TIKI EXIT: als nog in sluis → stuur naar tiki waypoint ipv sea target
                     local effTargetVec = BoatHack.sailTarget
+                    local inTiki = false  -- explicit flag: only the recorded sluice path skips the obstacle route
                     if getgenv().xSern_tikiExit and getgenv().xSern_tikiExit.getActiveWaypoint then
                         local wp = getgenv().xSern_tikiExit.getActiveWaypoint(cur)
-                        if wp then effTargetVec = wp end
+                        if wp then effTargetVec = wp; inTiki = true end
                     end
                     -- STUCK ESCAPE phase 2: drive to the open-water point picked by the escape scan
                     if X._escapePoint and (X._escapeUntil or 0) > tick() then effTargetVec = X._escapePoint end
-                    -- EDGE GUARD (highest priority after the sluice): outside the safe box -> steer to box centre
-                    if not edgeSafe(cur) then
-                        effTargetVec = Vector3.new((WorldBounds.minX + WorldBounds.maxX) / 2, cur.Y, (WorldBounds.minZ + WorldBounds.maxZ) / 2)
-                        if (X._edgeLog or 0) + 3 < tick() then X._edgeLog = tick(); dbg("sail", "EDGE GUARD: too close to map edge, turning inward", true) end
+                    -- EDGE GUARD v6.9: the target is clamped INTO the safe box (edge margin + 300 studs) instead of
+                    -- swapping it for the map centre. The old version (log 21:07) fought the danger target at the edge
+                    -- and, because the swapped target looked like a sluice waypoint, steered with NO obstacle avoidance
+                    -- straight into a rock. Now the route (rocks, islands) always stays on.
+                    if not inTiki then
+                        local m = (S.EdgeMargin or 2500) + 300
+                        local cx = math.clamp(effTargetVec.X, WorldBounds.minX + m, WorldBounds.maxX - m)
+                        local cz = math.clamp(effTargetVec.Z, WorldBounds.minZ + m, WorldBounds.maxZ - m)
+                        if cx ~= effTargetVec.X or cz ~= effTargetVec.Z then
+                            effTargetVec = Vector3.new(cx, effTargetVec.Y, cz)
+                            if (X._edgeLog or 0) + 3 < tick() then X._edgeLog = tick(); dbg("sail", string.format("EDGE GUARD: target clamped inside the safe box -> %.0f,%.0f", cx, cz), true) end
+                        end
                     end
                     -- BASELINE: direct steer toward target via cross product (works for any angle)
                     local toTgt = Vector3.new(effTargetVec.X - cur.X, 0, effTargetVec.Z - cur.Z)
@@ -2525,8 +2534,6 @@ local function hookInputModule()
                         dbg("sail", ("OBSTACLE ahead %.0f studs -> turn %s (L%.0f/R%.0f)"):format(ahead, side < 0 and "left" or "right", left, right), true)
                         return side * math.rad(80), true  -- hard turn (full rudder)
                     end
-                    local escaping = X._escapePoint ~= nil and (X._escapeUntil or 0) > tick() and effTargetVec == X._escapePoint
-                    local inTiki = effTargetVec ~= BoatHack.sailTarget and not escaping  -- following recorded sluice path
                     -- RAY ROUTE (v6.8): what the boat can see within 500 studs decides where it goes.
                     --  * 72 headings (5°): a box as wide as the hull (+6 studs each side) is shape-cast (Blockcast) along
                     --    each heading at the waterline, so a heading only counts as open if the whole hull fits
