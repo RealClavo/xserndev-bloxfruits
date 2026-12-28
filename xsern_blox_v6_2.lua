@@ -2004,7 +2004,7 @@ local function hookInputModule()
                     -- and a small preference for its current/previous heading so it doesn't flip-flop. Blocked
                     -- headings are never chosen while any open one exists; in a dead end it backs off.
                     local function pathScan()
-                        local P = BoatHack._path or {at = 0, clear = {}, n = 24}
+                        local P = BoatHack._path or {at = 0, clear = {}, n = 48}  -- 7.5° steps: fine enough to find narrow gaps
                         BoatHack._path = P
                         local N = P.n
                         local spd = 0
@@ -2045,7 +2045,8 @@ local function hookInputModule()
                                             local flatD = (Vector3.new(d.Position.X, 0, d.Position.Z) - Vector3.new(cur.X, 0, cur.Z)).Magnitude
                                             local rad = math.max(d.Size.X, d.Size.Z) / 2
                                             if top > waterY - 2 and flatD - rad < LEN + 50 then
-                                                P.rocks[#P.rocks + 1] = {x = d.Position.X, z = d.Position.Z, r = rad}
+                                                -- oriented box (not a circle): long thin rocks no longer close the gaps next to them
+                                                P.rocks[#P.rocks + 1] = {cf = d.CFrame, hx = d.Size.X / 2, hz = d.Size.Z / 2, x = d.Position.X, z = d.Position.Z, r = rad}
                                             end
                                         end
                                     end
@@ -2074,7 +2075,7 @@ local function hookInputModule()
                                 end
                                 -- LAND PROBE: beaches/flat islands give no wall hit (normal points up), so also cast DOWN
                                 -- along the heading every 50 studs; ground at/above the waterline = land at that distance
-                                for dstep = 25, best, 50 do
+                                for dstep = 25, math.min(best, 700), 70 do
                                     local o = Vector3.new(cur.X, waterY + 150, cur.Z) + dir * dstep
                                     local h = workspace:Raycast(o, Vector3.new(0, -200, 0), rp)
                                     if h and h.Instance and h.Position.Y > waterY - 3 then
@@ -2088,15 +2089,28 @@ local function hookInputModule()
                                 end
                                 -- rock circles (inflated by half the hull width)
                                 for _, rk in P.rocks or {} do
+                                    -- quick reject by bounding circle, then exact 2D slab test against the rock's box
                                     local ox, oz = rk.x - cur.X, rk.z - cur.Z
                                     local along = ox * dir.X + oz * dir.Z
-                                    if along > 0 then
-                                        local perpD = math.abs(ox * dir.Z - oz * dir.X)
-                                        local R = rk.r + hw
-                                        if perpD < R then
-                                            local hitD = along - math.sqrt(R * R - perpD * perpD)
-                                            if hitD < best then best = math.max(hitD, 0) end
+                                    local perpD = math.abs(ox * dir.Z - oz * dir.X)
+                                    if along > -rk.r and perpD < rk.r + hw and along - rk.r < best then
+                                        local lo = rk.cf:PointToObjectSpace(Vector3.new(cur.X, rk.cf.Position.Y, cur.Z))
+                                        local ld = rk.cf:VectorToObjectSpace(dir)
+                                        local ex, ez = rk.hx + hw, rk.hz + hw
+                                        local tmin, tmax = 0, best
+                                        local ok = true
+                                        for _, ax in ipairs({{lo.X, ld.X, ex}, {lo.Z, ld.Z, ez}}) do
+                                            local o0, d0, e0 = ax[1], ax[2], ax[3]
+                                            if math.abs(d0) < 1e-6 then
+                                                if math.abs(o0) > e0 then ok = false break end
+                                            else
+                                                local t1, t2 = (-e0 - o0) / d0, (e0 - o0) / d0
+                                                if t1 > t2 then t1, t2 = t2, t1 end
+                                                tmin, tmax = math.max(tmin, t1), math.min(tmax, t2)
+                                                if tmin > tmax then ok = false break end
+                                            end
                                         end
+                                        if ok then best = math.min(best, tmin) end
                                     end
                                 end
                                 -- clearance is measured from the boat centre: subtract the bow so "0" = bow touching
@@ -2106,9 +2120,13 @@ local function hookInputModule()
                         local function idxOf(v) local a = math.atan2(v.Z, v.X); if a < 0 then a += math.pi * 2 end; return math.floor(a / (math.pi * 2) * N + 0.5) % N + 1 end
                         local function dirOf(i) local a = (i - 1) / N * math.pi * 2; return Vector3.new(math.cos(a), 0, math.sin(a)) end
                         local function angBetween(u, v) return math.acos(math.clamp(u:Dot(v), -1, 1)) end
-                        local function safeClear(i)  -- margin: a heading is only as open as its neighbours
+                        local function safeClear(i)
+                            -- at speed a heading is only as open as its neighbours (margin for drift); slow (narrow
+                            -- passages) the hull-width rays/boxes are margin enough, so gaps stay usable
+                            local c = P.clear[i] or LEN
+                            if (P.measSpd or 0) < 70 then return c end
                             local l = P.clear[(i - 2) % N + 1] or LEN; local r = P.clear[i % N + 1] or LEN
-                            return math.min(P.clear[i] or LEN, (l + (P.clear[i] or LEN)) / 2, (r + (P.clear[i] or LEN)) / 2)
+                            return math.min(c, (l + c) / 2, (r + c) / 2)
                         end
                         local flat = Vector3.new(look.X, 0, look.Z); flat = flat.Magnitude > 0.01 and flat.Unit or Vector3.new(0, 0, -1)
                         local want = toTgtUnit
@@ -2178,7 +2196,7 @@ local function hookInputModule()
                             -- and slower when few headings are open, i.e. inside a rock field)
                             local room = math.min(front, safeClear(bestI))
                             local want = math.clamp((room - 30) / 4, 25, 200)
-                            if openCount < 8 then want = math.min(want, 60) end
+                            if openCount < N / 3 then want = math.min(want, 50) end  -- rock field / narrow passage: crawl through
                             if front < 25 then thr = -127                     -- bow at a rock: back straight off
                             elseif spd > want * 1.25 then thr = 0             -- coast to bleed speed
                             elseif spd > want then thr = 60
