@@ -1107,10 +1107,11 @@ local function findGhostShip() return findSeaEventByName("Ghost") end
 local function findSwanAdmiral() return findEnemyContains("Swan Admiral") end
 local function findCursedCaptain() return findEnemyContains("Cursed Captain") end
 
+X._abandoned = setmetatable({}, {__mode = "k"})  -- boats being replaced by a boat reset: never "my boat" again
 local function myBoat()
     if not workspace:FindFirstChild("Boats") then return end
     for _, v in safeChildren(workspace.Boats) do
-        if v:IsA("Model") and v:FindFirstChild("Owner") and tostring(v.Owner.Value) == LP.Name
+        if v:IsA("Model") and not X._abandoned[v] and v:FindFirstChild("Owner") and tostring(v.Owner.Value) == LP.Name
           and v:FindFirstChild("Humanoid") and v.Humanoid.Value > 0 and v:FindFirstChild("Engine") and dist(v.Engine) <= 6000 then
             return v
         end
@@ -1466,8 +1467,12 @@ local function boatHealth(b)
     if hv and hv:IsA("ValueBase") then
         local v = tonumber(hv.Value)
         if v then
-            local mx = tonumber(b:GetAttribute("MaxHealth")) or v
-            return v, mx
+            -- VERIFIED (ShipHud.lua health()): MaxHealth SHRINKS with damage (the grey "locked" part of the Ship bar);
+            -- the real full value is OriginalMaxHealth. Percentages must use that one (log: 1640/2242 shown as 73 %,
+            -- real 1640/2500 = 66 % - the reset threshold was practically never reached).
+            local cur = tonumber(b:GetAttribute("MaxHealth")) or v
+            local full = tonumber(b:GetAttribute("OriginalMaxHealth")) or cur
+            return v, full, cur
         end
     end
     if hv and hv:IsA("Humanoid") then return hv.Health, hv.MaxHealth end
@@ -3523,32 +3528,49 @@ end)
 --==[ BOAT HP WATCHER ]==--
 -- Runs independent of the sea loop so it also fires during fights / Leviathan / long sails.
 -- Reset = leave the low boat, go to the Boat Dealer, buy F.BoatType again, sit at the helm.
+-- v6.13 fixes (it "did not work"):
+--  * percent now uses OriginalMaxHealth (MaxHealth shrinks with damage, so the threshold was never reached)
+--  * the old boat is marked abandoned before the rebuy, so myBoat() / the helm seat pick the NEW boat, not the wreck
+--  * no reset while the low-HP retreat owns the character (travel tweens are blocked then) - it waits for it
+--  * if no new boat shows up, the old one is used again instead of leaving you without a boat
 -- UNVERIFIED: whether the server despawns the old boat on a new BuyBoat (logged as old_boat_gone=...)
 task.spawn(function()
+    local waitLog = 0
     while task.wait(0.5) do
         if X.Killed then break end
         local sailing = F.AutoSeaEvent or F.AutoLeviathanOnly or F.AutoFrozenDim or F.AutoRetrieveHeart
         if F.BoatHPReset and sailing and not X._boatResetting then
             local b = myBoat()
-            local hp, mx = boatHealth(b)
-            if b and hp and mx and mx > 0 then
-                local pct = hp / mx * 100
+            local hp, full, curMax = boatHealth(b)
+            if b and hp and full and full > 0 then
+                local pct = hp / full * 100
                 local th = F.BoatHPThreshold or 25
-                if pct > 0 and pct <= th and (X._boatResetAt or 0) + 20 < tick() then
+                if pct > 0 and pct <= th and X._retreating then
+                    if tick() > waitLog then waitLog = tick() + 5; dbg("boatreset", string.format("hull %.0f%% <= %d%% but the low-HP retreat is active - reset right after it", pct, th), true) end
+                elseif pct > 0 and pct <= th and (X._boatResetAt or 0) + 20 < tick() then
                     X._boatResetting = true; X._boatResetAt = tick()
                     local ok, err = pcall(function()
-                        dbg("boatreset", string.format("hull %d/%d (%.0f%%) <= %d%% -> resetting boat", hp, mx, pct, th), true)
+                        dbg("boatreset", string.format("hull %d/%d (%.0f%%, bar max now %d) <= %d%% -> resetting boat", hp, full, pct, curMax or full, th), true)
                         notify("Boat", string.format("Hull %.0f%% — resetting boat", pct), 5)
                         if getgenv().xSern_WASDMacro then pcall(getgenv().xSern_WASDMacro.clearTarget) end
                         releaseAllKeys(); stopTween()
+                        BoatHack.sailTarget = nil
                         local _, _, h = getChar()
                         if h then pcall(function() h.Sit = false; h.Jump = true end) end
                         task.wait(0.4)
+                        X._abandoned[b] = true  -- from now on myBoat() ignores the wreck
                         buyBoat(F.BoatType or "Guardian")
-                        local nb = myBoat(); local nhp, nmx = boatHealth(nb)
+                        local nb = myBoat()
+                        local t0 = tick()
+                        while not nb and tick() - t0 < 10 do task.wait(0.5); nb = myBoat() end
+                        local nhp, nfull = boatHealth(nb)
                         dbg("boatreset", string.format("after rebuy: boat=%s hp=%s/%s new=%s old_boat_gone=%s",
-                            nb and nb.Name or "none", tostring(nhp), tostring(nmx), tostring(nb ~= nil and nb ~= b), tostring(b.Parent == nil)), true)
-                        notify("Boat", nb and nb ~= b and "New boat ready" or "Rebuy failed — check log [boatreset]", 5)
+                            nb and nb.Name or "none", tostring(nhp), tostring(nfull), tostring(nb ~= nil), tostring(b.Parent == nil)), true)
+                        if not nb and b.Parent then
+                            X._abandoned[b] = nil  -- no new boat: keep sailing the old one rather than none
+                            dbg("boatreset", "no new boat appeared - continuing with the old boat", true)
+                        end
+                        notify("Boat", nb and "New boat ready" or "Rebuy failed — check log [boatreset]", 5)
                         U.sendHook("Boat reset", string.format("hull %.0f%% -> rebought %s", pct, tostring(F.BoatType)), 15158332)
                     end)
                     if not ok then dbg("ERR", "boatreset: " .. tostring(err), true) end
@@ -3556,7 +3578,7 @@ task.spawn(function()
                     X._boatResetting = false
                 elseif X.logAllowed and (X._boatHpLog or 0) + 10 < tick() then
                     X._boatHpLog = tick()
-                    dbg("boatreset", string.format("hull %d/%d (%.0f%%), reset at <= %d%%", hp, mx, pct, th), false)
+                    dbg("boatreset", string.format("hull %d/%d (%.0f%%, bar max now %d), reset at <= %d%%", hp, full, pct, curMax or full, th), false)
                 end
             end
         end
