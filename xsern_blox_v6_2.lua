@@ -1971,6 +1971,16 @@ local function hookInputModule()
                         local N = P.n
                         local spd = 0
                         pcall(function() local v = engine.AssemblyLinearVelocity; spd = Vector3.new(v.X, 0, v.Z).Magnitude end)
+                        -- the boat sim moves the hull without physics velocity (log: need stayed at the 140 minimum while
+                        -- front dropped 222 -> 115 in 2 s), so measure real speed from position over time
+                        do
+                            local now = tick()
+                            if P.lastPos and now - P.lastT >= 0.25 then
+                                P.measSpd = (Vector3.new(cur.X, 0, cur.Z) - Vector3.new(P.lastPos.X, 0, P.lastPos.Z)).Magnitude / (now - P.lastT)
+                                P.lastPos, P.lastT = cur, now
+                            elseif not P.lastPos then P.lastPos, P.lastT = cur, now end
+                            spd = math.max(spd, P.measSpd or 0)
+                        end
                         local LEN = 700
                         if tick() - P.at > 0.2 then
                             P.at = tick()
@@ -1982,8 +1992,27 @@ local function hookInputModule()
                             local wb = map and map:FindFirstChild("WaterBase-Plane")
                             local waterY = wb and (wb.Position.Y + wb.Size.Y / 2) or X.seaY()
                             local scenery = map and map:FindFirstChild("SeaScenery")
-                            local hw = 20
-                            pcall(function() local e = b:GetExtentsSize(); hw = math.clamp(math.min(e.X, e.Z) / 2 + 6, 12, 40) end)
+                            local hw, halfLen = 20, 40
+                            pcall(function() local e = b:GetExtentsSize(); hw = math.clamp(math.min(e.X, e.Z) / 2 + 6, 12, 40); halfLen = math.clamp(math.max(e.X, e.Z) / 2, 20, 90) end)
+                            P.halfLen = halfLen
+                            -- ROCK LIST (geometry, not raycasts): Map.SeaScenery rocks can be CanQuery=false / non-colliding,
+                            -- so rays may miss them. Every rock part near us becomes a circle we test each heading against.
+                            if tick() - (P.rocksAt or 0) > 1 then
+                                P.rocksAt = tick(); P.rocks = {}
+                                local sc = map and map:FindFirstChild("SeaScenery")
+                                if sc then
+                                    for _, d in sc:GetDescendants() do
+                                        if d:IsA("BasePart") and d.Transparency < 0.9 then
+                                            local top = d.Position.Y + d.Size.Y / 2
+                                            local flatD = (Vector3.new(d.Position.X, 0, d.Position.Z) - Vector3.new(cur.X, 0, cur.Z)).Magnitude
+                                            local rad = math.max(d.Size.X, d.Size.Z) / 2
+                                            if top > waterY - 2 and flatD - rad < LEN + 50 then
+                                                P.rocks[#P.rocks + 1] = {x = d.Position.X, z = d.Position.Z, r = rad}
+                                            end
+                                        end
+                                    end
+                                end
+                            end
                             for i = 1, N do
                                 local a = (i - 1) / N * math.pi * 2
                                 local dir = Vector3.new(math.cos(a), 0, math.sin(a))
@@ -2019,7 +2048,21 @@ local function hookInputModule()
                                         end
                                     end
                                 end
-                                P.clear[i] = best
+                                -- rock circles (inflated by half the hull width)
+                                for _, rk in P.rocks or {} do
+                                    local ox, oz = rk.x - cur.X, rk.z - cur.Z
+                                    local along = ox * dir.X + oz * dir.Z
+                                    if along > 0 then
+                                        local perpD = math.abs(ox * dir.Z - oz * dir.X)
+                                        local R = rk.r + hw
+                                        if perpD < R then
+                                            local hitD = along - math.sqrt(R * R - perpD * perpD)
+                                            if hitD < best then best = math.max(hitD, 0) end
+                                        end
+                                    end
+                                end
+                                -- clearance is measured from the boat centre: subtract the bow so "0" = bow touching
+                                P.clear[i] = math.max(best - halfLen, 0)
                             end
                         end
                         local function idxOf(v) local a = math.atan2(v.Z, v.X); if a < 0 then a += math.pi * 2 end; return math.floor(a / (math.pi * 2) * N + 0.5) % N + 1 end
@@ -2031,7 +2074,8 @@ local function hookInputModule()
                         end
                         local flat = Vector3.new(look.X, 0, look.Z); flat = flat.Magnitude > 0.01 and flat.Unit or Vector3.new(0, 0, -1)
                         local want = toTgtUnit
-                        local need = math.clamp(spd * 4, 140, 450)  -- clearance needed to keep going at this speed
+                        -- clearance needed ahead of the BOW at this speed (~5 s of travel, turning circle included)
+                        local need = math.clamp(spd * 5, 160, 500)
                         local prev = P.prevDir or flat
                         local bestI, bestScore, openCount = nil, nil, 0
                         for i = 1, N do
@@ -2049,7 +2093,7 @@ local function hookInputModule()
                             -- dead end: take the MOST open heading and back off if the bow is boxed in
                             local bc
                             for i = 1, N do local c = safeClear(i); if not bc or c > bc then bc, bestI = c, i end end
-                            thr = front < 60 and -127 or 100
+                            thr = front < 40 and -127 or 80
                         end
                         local chosen = dirOf(bestI)
                         P.prevDir = chosen
@@ -2066,13 +2110,14 @@ local function hookInputModule()
                         -- the boat only turns while it has way on: low throttle (45) made it stand still with full
                         -- rudder in open water (log: open 24/24, front 700, thr 45, look unchanged for 15 s)
                         if thr > 0 then
-                            if front < 35 then thr = -127                     -- bow against a rock: back straight off
-                            elseif front < need * 0.6 then thr = 100
+                            if front < 25 then thr = -127                     -- bow at a rock: back straight off
+                            elseif front < need * 0.5 then thr = 70           -- close: slow down but keep way on to turn
+                            elseif front < need then thr = 100
                             else thr = 127 end
                         end
                         if (X._pathLog or 0) + 2 < tick() then
                             X._pathLog = tick()
-                            dbg("sail", string.format("PATH open %d/%d front=%.0f need=%.0f -> turn %.0f° thr=%d", openCount, N, front, need, math.deg(ang), thr), true)
+                            dbg("sail", string.format("PATH open %d/%d front=%.0f need=%.0f spd=%.0f rocks=%d -> turn %.0f° thr=%d", openCount, N, front, need, spd, #(P.rocks or {}), math.deg(ang), thr), true)
                         end
                         BoatHack._ahead, BoatHack._block = front, need
                         return ang, thr
