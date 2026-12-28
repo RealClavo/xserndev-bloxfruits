@@ -880,7 +880,12 @@ do
         if X.Killed then return end
         if not (F.AutoSeaEvent or F.AutoLeviathanOnly or F.AutoFrozenDim or F.AutoRetrieveHeart) then X._seaHover = nil return end
         local c = LP.Character; local r = c and c:FindFirstChild("HumanoidRootPart"); local h = c and c:FindFirstChildOfClass("Humanoid")
-        if not r or not h or h.Health <= 0 or h.SeatPart then return end
+        if not r or not h or h.Health <= 0 then return end
+        local fighting = tick() - (X._seaFightAt or 0) < 3
+        if h.SeatPart then
+            if not fighting then return end
+            pcall(function() h.Sit = false end)
+        end
         local sy = X.seaY()
         local hoverY = sy + (S.SeaHoverHeight or 14)
         -- hold the fight hover point (fresh within 0.6 s)
@@ -2180,6 +2185,7 @@ local function startSitLock()
     sitLockConn = RunService.Heartbeat:Connect(function()
         if X.Killed or not (F.AutoSeaEvent or F.AutoLeviathanOnly or F.AutoFrozenDim or F.AutoRetrieveHeart or F.AutoKitsuneIsland or F.AutoPrehistoricIsland) then return end
         if X._sitLockPaused then return end
+        if tick() - (X._seaFightAt or 0) < 3 then return end  -- fighting a sea target: stay off the seat
         local b = myBoat(); if not b then return end
         local seat, isReal = findRealSeat(b)
         if not seat then return end
@@ -2409,6 +2415,18 @@ local function autoSeaEvent()
             local target = c[2]()
             if target then
                 dbg("sea","hunting " .. target.Name, true)
+                -- FIGHT MODE: leave the helm and keep the sit-lock from pulling us back into the seat (it did: the
+                -- boat drifts next to the fish and seat:Sit() dragged the player down to water level every 2 s)
+                X._seaFightAt = tick()
+                do
+                    local _, _, hh = getChar()
+                    if hh and hh.SeatPart then
+                        if getgenv().xSern_WASDMacro then pcall(getgenv().xSern_WASDMacro.clearTarget) end
+                        releaseAllKeys()
+                        pcall(function() hh.Sit = false; hh.Jump = true end)
+                        dbg("sea", "left the helm to fight " .. target.Name, true)
+                    end
+                end
                 -- is this a sea beast? (in SeaBeasts folder)
                 if target.Parent and target.Parent.Name == "SeaBeasts" then
                     dbg("sea","M1 attack on sea beast", true)
