@@ -534,10 +534,13 @@ end
 -- cfg = {weapon = fn->"All"|tooltip, m1 = fn->tooltip (All mode), skills = fn->bool, gap = fn->sec}
 getgenv().xSern_newAttacker = function(name, cfg)
     local A = {name = name, skillAt = 0, skillIdx = 0, rot = {w = 1, k = 0, n = 0}}
+    -- cfg.allowKey(keyName) -> bool : per-key filter (e.g. keep transform moves off at sea)
+    local function allowed(k) return not cfg.allowKey or cfg.allowKey(k.Name) end
+    local function anyAllowed() for _, k in SkillKeys do if allowed(k) then return true end end return false end
     local function press(k) pcall(function() VIM:SendKeyEvent(true, k, false, game); task.wait(0.05); VIM:SendKeyEvent(false, k, false, game) end) end
     function A.hit(pos)
         local wsel = cfg.weapon and cfg.weapon() or "Melee"
-        local useSkills = cfg.skills and cfg.skills()
+        local useSkills = cfg.skills and cfg.skills() and anyAllowed()
         if wsel == "All" then
             local R = A.rot
             R.n += 1
@@ -554,6 +557,9 @@ getgenv().xSern_newAttacker = function(name, cfg)
             end
             local w = RotWeapons[R.w]
             if not hasTip(w) then if not cfg.noM1 then nativeM1(pos) end; return end
+            -- next allowed key of this weapon (disabled keys are skipped, never pressed)
+            while R.k < #SkillKeys and not allowed(SkillKeys[R.k + 1]) do R.k += 1 end
+            if R.k >= #SkillKeys then return end
             equipByTooltip(w); R.k += 1; aimAt(pos); press(SkillKeys[R.k])
             return
         end
@@ -562,8 +568,11 @@ getgenv().xSern_newAttacker = function(name, cfg)
         local gap = cfg.gap and cfg.gap() or 0.6
         if useSkills and A.skillAt + gap < tick() then
             A.skillAt = tick()
-            A.skillIdx = A.skillIdx % #SkillKeys + 1
-            aimAt(pos); press(SkillKeys[A.skillIdx])
+            for _ = 1, #SkillKeys do
+                A.skillIdx = A.skillIdx % #SkillKeys + 1
+                if allowed(SkillKeys[A.skillIdx]) then break end
+            end
+            if allowed(SkillKeys[A.skillIdx]) then aimAt(pos); press(SkillKeys[A.skillIdx]) end
         end
     end
     return A
@@ -589,7 +598,7 @@ local function attackNearby(range, mode)
     if mode ~= "native" then  -- default (farm, mastery, boss, elite, combat): the user-tested registerHit path with the CURRENT weapon
         registerHit(parts, parts[1][1]:FindFirstChild("Head") or parts[1][2]); return
     end
-    X._seaAtk = X._seaAtk or getgenv().xSern_newAttacker("sea", {
+    X._seaAtk = X._seaAtk or getgenv().xSern_newAttacker("sea", {allowKey = X.seaKeyAllowed, 
         weapon = function() return F.SeaWeapon or "All" end, m1 = function() return F.SeaM1Weapon or "Melee" end,
         skills = function() return F.SeaUseSkills ~= false end, gap = function() return S.SkillGap or 0.6 end})
     X._seaAtk.hit(parts[1][2].Position)
@@ -912,6 +921,8 @@ end  -- autoBossTick
 end  -- do block (Bosses)
 
 --==[ SEA EVENTS - uses workspace.SeaEvents folder + SeaBeasts ]==--
+-- per-key skill filter for ALL sea fights (transform fruits: keep the transform key off). Key -> F.SeaKey_<K>
+X.seaKeyAllowed = function(keyName) return F["SeaKey_" .. keyName] == true end
 -- SEA SURFACE (VERIFIED: Modules/Boats/CannonAmmo.SEA_SURFACE, used by AimLine.lua); fallback = WaterBase-Plane top
 X.seaY = function()
     if X._seaY then return X._seaY end
@@ -1238,7 +1249,7 @@ local function seaBeastM1(sb)
     local maxTime = 60  -- max 1 min per beast
     local t0 = tick()
     while sb and sb.Parent and (sbHealth(sb) or 0) > 0 and (tick() - t0) < maxTime and not X.Killed do
-        X._beastAtk = X._beastAtk or getgenv().xSern_newAttacker("sea_beast", {
+        X._beastAtk = X._beastAtk or getgenv().xSern_newAttacker("sea_beast", {allowKey = X.seaKeyAllowed, 
             weapon = function() return F.SeaWeapon or "All" end, m1 = function() return F.SeaM1Weapon or "Melee" end,
             skills = function() return F.SeaUseSkills ~= false end, gap = function() return S.SkillGap or 0.6 end})
         pcall(X._beastAtk.hit, root.Position)
@@ -2378,7 +2389,7 @@ X.fishPunch = function(target)
     stopTween()
     pcall(sethiddenproperty, LP, "SimulationRadius", math.huge)
     -- damage = target-only hit (works from above, like Combat > Slow Punch); the attacker only adds skill keys
-    X._fishAtk = X._fishAtk or getgenv().xSern_newAttacker("sea_fish", {noM1 = true,
+    X._fishAtk = X._fishAtk or getgenv().xSern_newAttacker("sea_fish", {allowKey = X.seaKeyAllowed, noM1 = true,
         weapon = function() return F.SeaWeapon or "All" end, m1 = function() return F.SeaM1Weapon or "Melee" end,
         skills = function() return F.SeaUseSkills ~= false end, gap = function() return S.SkillGap or 0.6 end})
     local hitWeapon = (F.SeaWeapon == nil or F.SeaWeapon == "All") and (F.SeaM1Weapon or "Melee") or F.SeaWeapon
@@ -2422,7 +2433,7 @@ X.crewPunch = function(target)
     stopTween()
     pcall(sethiddenproperty, LP, "SimulationRadius", math.huge)
     -- damage = target-only hit (works from above, like Combat > Slow Punch); the attacker only adds skill keys
-    X._crewAtk = X._crewAtk or getgenv().xSern_newAttacker("sea_crew", {noM1 = true,
+    X._crewAtk = X._crewAtk or getgenv().xSern_newAttacker("sea_crew", {allowKey = X.seaKeyAllowed, noM1 = true,
         weapon = function() return F.SeaWeapon or "All" end, m1 = function() return F.SeaM1Weapon or "Melee" end,
         skills = function() return F.SeaUseSkills ~= false end, gap = function() return S.SkillGap or 0.6 end})
     local hitWeapon = (F.SeaWeapon == nil or F.SeaWeapon == "All") and (F.SeaM1Weapon or "Melee") or F.SeaWeapon
@@ -5334,7 +5345,10 @@ Tabs.Sea:AddToggle("SeaEvt_Shark",{Title="Sharks", Default=false}):OnChanged(fun
 Tabs.Sea:AddToggle("SeaEvt_Piranha",{Title="Piranhas", Default=false}):OnChanged(function(v) F.SeaEvt_Piranha=v end)
 Tabs.Sea:AddDropdown("SeaWeapon",{Title="Sea fight weapon (All = skills of all 4)", Values={"All","Melee","Blox Fruit","Sword","Gun"}, Default="All", Multi=false}):OnChanged(function(v) F.SeaWeapon=v end); F.SeaWeapon="All"
 Tabs.Sea:AddDropdown("SeaM1Weapon",{Title="M1 weapon in All mode", Values={"Melee","Sword"}, Default="Melee", Multi=false}):OnChanged(function(v) F.SeaM1Weapon=v end); F.SeaM1Weapon="Melee"
-Tabs.Sea:AddToggle("SeaUseSkills",{Title="Use skills Z/X/C/V/F at sea", Default=false}):OnChanged(function(v) F.SeaUseSkills=v end); F.SeaUseSkills=false
+Tabs.Sea:AddToggle("SeaUseSkills",{Title="Use skills at sea (only the keys ticked below)", Default=false}):OnChanged(function(v) F.SeaUseSkills=v end); F.SeaUseSkills=false
+for _, k in {"Z", "X", "C", "V", "F"} do
+    Tabs.Sea:AddToggle("SeaKey_" .. k, {Title="   Sea skill " .. k .. " (untick transform moves)", Default=false}):OnChanged(function(v) F["SeaKey_" .. k] = v end); F["SeaKey_" .. k] = false
+end
 Tabs.Sea:AddSlider("CrewHoverHeight",{Title="Ship crew: hover height above crew", Default=15, Min=3, Max=40, Rounding=0}):OnChanged(function(v) S.CrewHoverHeight=v end); S.CrewHoverHeight=15
 Tabs.Sea:AddSlider("CrewPunchDelay",{Title="Ship crew punch delay (ms)", Default=25, Min=10, Max=300, Rounding=0}):OnChanged(function(v) S.CrewPunchDelay=v/1000 end); S.CrewPunchDelay=0.025
 Tabs.Sea:AddSlider("FishPunchDelay",{Title="Fish punch delay (ms) - sharks/piranhas/terrorshark", Default=25, Min=10, Max=300, Rounding=0}):OnChanged(function(v) S.FishPunchDelay=v/1000 end); S.FishPunchDelay=0.025
