@@ -440,6 +440,9 @@ end
 -- target-only hit (the Combat > Slow Punch damage path): sends the hit for THIS model's parts, so it lands
 -- while we hover above it. Exposed for the sea punches, which each call it with their own target.
 X.hitModel = function(model)
+    -- at most ~12 hits/s overall: faster spam only fills the remote queue (log: "invocation queue exhausted")
+    if (X._hitAt or 0) + 0.08 > tick() then return end
+    X._hitAt = tick()
     local parts = {}
     for _, b in model:GetChildren() do if b:IsA("BasePart") then parts[#parts + 1] = {model, b} end end
     if #parts == 0 then return end
@@ -1057,7 +1060,7 @@ local function myBoat()
     if not workspace:FindFirstChild("Boats") then return end
     for _, v in safeChildren(workspace.Boats) do
         if v:IsA("Model") and v:FindFirstChild("Owner") and tostring(v.Owner.Value) == LP.Name
-          and v:FindFirstChild("Humanoid") and v.Humanoid.Value > 0 and v:FindFirstChild("Engine") and dist(v.Engine) <= 2500 then
+          and v:FindFirstChild("Humanoid") and v.Humanoid.Value > 0 and v:FindFirstChild("Engine") and dist(v.Engine) <= 6000 then
             return v
         end
     end
@@ -1995,7 +1998,7 @@ local function hookInputModule()
                             elseif not P.lastPos then P.lastPos, P.lastT = cur, now end
                             spd = math.max(spd, P.measSpd or 0)
                         end
-                        local LEN = 700
+                        local LEN = 1000  -- at ~150 studs/s the boat needs to see far (log: rocks found at 362 -> hit)
                         if tick() - P.at > 0.2 then
                             P.at = tick()
                             local map = workspace:FindFirstChild("Map")
@@ -2088,8 +2091,21 @@ local function hookInputModule()
                         end
                         local flat = Vector3.new(look.X, 0, look.Z); flat = flat.Magnitude > 0.01 and flat.Unit or Vector3.new(0, 0, -1)
                         local want = toTgtUnit
-                        -- clearance needed ahead of the BOW at this speed (~5 s of travel, turning circle included)
-                        local need = math.clamp(spd * 5, 160, 500)
+                        -- clearance needed ahead of the BOW at this speed (~4 s of travel, turning circle included)
+                        local need = math.clamp(spd * 4, 160, 700)
+                        local function sweepMin(i)
+                            -- smallest clearance on every heading the bow passes while turning to heading i
+                            local cur0 = idxOf(flat)
+                            local diff = (i - cur0 + N / 2) % N - N / 2
+                            local m = LEN
+                            local stepI = diff >= 0 and 1 or -1
+                            local k = cur0
+                            for _ = 1, math.abs(diff) do
+                                k = (k - 1 + stepI) % N + 1
+                                m = math.min(m, P.clear[k] or LEN)
+                            end
+                            return m
+                        end
                         local prev = P.prevDir or flat
                         local bestI, bestScore, openCount = nil, nil, 0
                         for i = 1, N do
@@ -2098,6 +2114,9 @@ local function hookInputModule()
                                 openCount += 1
                                 local d = dirOf(i)
                                 local score = angBetween(d, want) * 1.0 + angBetween(d, flat) * 0.35 + angBetween(d, prev) * 0.25 - (c / LEN) * 0.25
+                                -- turning arc check: the bow must not sweep through a rock on the way to this heading
+                                local sw = sweepMin(i)
+                                if sw < math.min(need * 0.35, 120) then score = score + 3 end
                                 if not bestScore or score < bestScore then bestI, bestScore = i, score end
                             end
                         end
@@ -2134,9 +2153,14 @@ local function hookInputModule()
                             end
                         end
                         if thr > 0 then
+                            -- SPEED GOVERNOR: target speed = what the open water allows (~4 s to the nearest thing ahead,
+                            -- and slower when few headings are open, i.e. inside a rock field)
+                            local room = math.min(front, safeClear(bestI))
+                            local want = math.clamp((room - 30) / 4, 25, 200)
+                            if openCount < 8 then want = math.min(want, 60) end
                             if front < 25 then thr = -127                     -- bow at a rock: back straight off
-                            elseif front < need * 0.5 then thr = 70           -- close: slow down but keep way on to turn
-                            elseif front < need then thr = 100
+                            elseif spd > want * 1.25 then thr = 0             -- coast to bleed speed
+                            elseif spd > want then thr = 60
                             else thr = 127 end
                         end
                         if (X._pathLog or 0) + 2 < tick() then
