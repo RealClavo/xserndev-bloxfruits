@@ -355,6 +355,7 @@ local function calcSpeed(d, cap)
     return math.min(cap, 200)  -- hard cap at 200, user confirmed safe
 end
 local function tween(target, speedCap, high)
+    if X._retreating then return nil end  -- the retreat owns the character
     if X.ModeFlags and (X._manualUntil or 0) < tick() and not F.Fly then
         local any = false
         if F.MasterToggle then for _, k in X.ModeFlags do if F[k] then any = true; break end end end
@@ -990,12 +991,21 @@ do
                 X._retreatPos = Vector3.new(r.Position.X + away.X, sy + (S.SeaRetreatHeight or 500), r.Position.Z + away.Z)
             end
             X._seaFightAt = tick()  -- keeps the sit-lock off
-            if h.SeatPart then pcall(function() h.Sit = false end) end
+            -- fully detach: seated chars get dragged back by the seat weld (looked like sinking under the water)
+            if h.SeatPart or h.Sit then
+                pcall(function() h.Sit = false; h.Jump = true end)
+                pcall(function() local sp = h.SeatPart; local w = sp and sp:FindFirstChild("SeatWeld"); if w then w:Destroy() end end)
+            end
+            -- no physics while we carry the character: no gravity pulling it down between frames
+            h.PlatformStand = true
+            for _, d in r:GetChildren() do if d:IsA("BodyMover") or d:IsA("AlignPosition") or d:IsA("LinearVelocity") then pcall(function() d:Destroy() end) end end
             -- the ESCAPE is fast (dying in range of gunners was the bug: 60 studs/s kept us in fire ~5 s);
             -- only the last part of the climb and the way back down are slow
             local distLeft = (X._retreatPos - r.Position).Magnitude
             local spd = distLeft > 120 and (S.RetreatEscapeSpeed or 300) or (S.RetreatMoveSpeed or 60)
+            pcall(stopTween)
             X.stepToward(r, X._retreatPos, spd, dt)
+            r.AssemblyAngularVelocity = Vector3.zero
             if (X._retreatLog or 0) + 1 < tick() then
                 X._retreatLog = tick()
                 dbg("sea", string.format("RETREAT hp=%.0f/%.0f y=%.0f left=%.0f", h.Health, h.MaxHealth, r.Position.Y - sy, distLeft), true)
@@ -2756,6 +2766,7 @@ task.spawn(function()
             elseif X._retreating and pct >= (S.SeaResumeHP or 70) then
                 X._retreating, X._retreatPos = false, nil
                 X._returning = true  -- the next fight lock brings us down slowly, then speeds up
+                pcall(function() h.PlatformStand = false end)
                 dbg("sea", string.format("RETREAT over: HP %.0f%% - back to fighting/sailing", pct), true)
             end
         end
