@@ -1808,7 +1808,7 @@ local function hookInputModule()
     -- (decoded -1..1) so the game's own encodeAxis keeps the wire format correct. sample() stays original.
     local function computeAxes()
         local throttle, steer = 127, 0
-        if (X._reverseUntil or 0) > tick() then return -1, 0 end  -- back straight off a rock
+        if (X._reverseUntil or 0) > tick() then return -1, 0 end  -- back straight off a rock (escape phase 1)
         if BoatHack.sailTarget and BoatHack.autoSteer then
             local b = myBoat()
             if b then
@@ -1822,6 +1822,8 @@ local function hookInputModule()
                         local wp = getgenv().xSern_tikiExit.getActiveWaypoint(cur)
                         if wp then effTargetVec = wp end
                     end
+                    -- STUCK ESCAPE phase 2: drive to the open-water point picked by the escape scan
+                    if X._escapePoint and (X._escapeUntil or 0) > tick() then effTargetVec = X._escapePoint end
                     -- EDGE GUARD (highest priority after the sluice): outside the safe box -> steer to box centre
                     if not edgeSafe(cur) then
                         effTargetVec = Vector3.new((WorldBounds.minX + WorldBounds.maxX) / 2, cur.Y, (WorldBounds.minZ + WorldBounds.maxZ) / 2)
@@ -1911,7 +1913,8 @@ local function hookInputModule()
                         dbg("sail", ("OBSTACLE ahead %.0f studs -> turn %s (L%.0f/R%.0f)"):format(ahead, side < 0 and "left" or "right", left, right), true)
                         return side * math.rad(80), true  -- hard turn (full rudder)
                     end
-                    local inTiki = effTargetVec ~= BoatHack.sailTarget  -- following recorded sluice path
+                    local escaping = X._escapePoint ~= nil and (X._escapeUntil or 0) > tick() and effTargetVec == X._escapePoint
+                    local inTiki = effTargetVec ~= BoatHack.sailTarget and not escaping  -- following recorded sluice path
                     local obstAng, nearBlock = 0, false
                     if not inTiki then obstAng, nearBlock = obstScan() end
                     -- combine: obstacle deflection overrides baseline if blocked
@@ -2358,7 +2361,9 @@ end))
 X.fishPunch = function(target)
     local hum = target:FindFirstChildOfClass("Humanoid"); local tr = target:FindFirstChild("HumanoidRootPart")
     if not hum or not tr or hum.Health <= 0 then return end
-    local function hoverPos() return X.aboveWater(tr.Position + Vector3.new(0, S.SeaHoverHeight or 14, 0)) end
+    -- hover Y is anchored to the SEA SURFACE, never to the fish: piranhas chase the player upward, and a
+    -- fish-relative hover made both climb together (log: depth 16 -> 309 -> 620 -> 1274)
+    local function hoverPos() return Vector3.new(tr.Position.X, X.seaY() + (S.SeaHoverHeight or 14), tr.Position.Z) end
     local _, r, h = getChar(); if not r or not h then return end
     local flat = (Vector3.new(r.Position.X, 0, r.Position.Z) - Vector3.new(tr.Position.X, 0, tr.Position.Z)).Magnitude
     if flat > 40 then X._seaHover = nil; tween(hoverPos(), S.TweenSpeed or 170); task.wait(0.1); return end
@@ -2378,6 +2383,8 @@ X.fishPunch = function(target)
     end)
     local t0 = tick()
     while hum.Health > 0 and tr.Parent and tick() - t0 < 30 and F.AutoSeaEvent and not X.Killed do
+        -- a fish that left the water (chasing us up) is out of reach of the sea fight: drop it
+        if tr.Position.Y > X.seaY() + (S.SeaHoverHeight or 14) + 60 then dbg("sea", "fish left the water, skipping " .. target.Name, true); break end
         pcall(X._fishAtk.hit, tr.Position)
         task.wait(S.FishPunchDelay or 0.05)
     end
@@ -2395,7 +2402,8 @@ X.crewPunch = function(target)
     local function hoverPos()
         local p = tr.Position + Vector3.new(0, S.CrewHoverHeight or 10, 0)
         local floor = X.seaY() + 4
-        return Vector3.new(p.X, math.max(p.Y, floor), p.Z)
+        local ceil = X.seaY() + 120  -- decks are never higher; stops any chase-climb loop
+        return Vector3.new(p.X, math.clamp(p.Y, floor, ceil), p.Z)
     end
     local _, r, h = getChar(); if not r or not h then return end
     if (r.Position - tr.Position).Magnitude > 60 then X._seaHover = nil; tween(hoverPos(), S.TweenSpeed or 170); task.wait(0.1); return end
@@ -4030,39 +4038,96 @@ getgenv().xSern_stuckEscape = (function()
         end
     }
 end)()
--- Count stuck events. After 2 fails → abandon boat, char-tween/fly to target.
-trackThread(task.spawn(function()
-    while not X.Killed do
-        task.wait(3)
-        if BoatHack.sailTarget and BoatHack.autoSteer then
-            local b = myBoat()
-            if b then
-                local engine = pickBoatPivot(b)
+-- STUCK ESCAPE (v6.6): after 3 s without progress, scan 16 headings around the boat for open water,
+-- back off straight for 1.5 s, then drive to the most open point (biased toward the real target) for 5/8/12 s.
+-- Each retry excludes the heading that already failed. Resets after 10 s of normal movement.
+do
+    local function escapeScan(b, cur, target, avoidDirs)
+        local map = workspace:FindFirstChild("Map")
+        local rp = RaycastParams.new()
+        rp.FilterType = Enum.RaycastFilterType.Include
+        rp.FilterDescendantsInstances = map and {workspace.Terrain, map} or {workspace.Terrain}
+        rp.IgnoreWater = true
+        local waterY = X.seaY()
+        local function clear(dir, len)
+            local best = len
+            for _, hgt in ipairs({1.5, 6, 18}) do
+                local o = Vector3.new(cur.X, waterY + hgt, cur.Z)
+                local h = workspace:Raycast(o, dir * len, rp)
+                if h and h.Normal.Y < 0.8 then best = math.min(best, (h.Position - o).Magnitude) end
+            end
+            return best
+        end
+        local toT = target and Vector3.new(target.X - cur.X, 0, target.Z - cur.Z)
+        toT = toT and toT.Magnitude > 1 and toT.Unit or nil
+        local bestDir, bestScore, bestClear
+        for i = 0, 15 do
+            local a = math.rad(i * 22.5)
+            local dir = Vector3.new(math.cos(a), 0, math.sin(a))
+            local skip = false
+            for _, ad in avoidDirs do if dir:Dot(ad) > 0.7 then skip = true; break end end
+            if not skip then
+                local c = clear(dir, 600)
+                local score = c + (toT and dir:Dot(toT) * 150 or 0)
+                if c >= 150 and (not bestScore or score > bestScore) then bestDir, bestScore, bestClear = dir, score, c end
+            end
+        end
+        return bestDir, bestClear
+    end
+    trackThread(task.spawn(function()
+        while not X.Killed do
+            task.wait(1)
+            if not (BoatHack.sailTarget and BoatHack.autoSteer) then
+                X._lastBoatPos, X._stuckCount, X._escapeTries, X._escapePoint = nil, 0, 0, nil
+            else
+                local b = myBoat(); local engine = b and pickBoatPivot(b)
                 if engine then
                     local pos = engine.Position
-                    local lastP = X._lastBoatPos
-                    X._lastBoatPos = pos
-                    if lastP and (pos - lastP).Magnitude < 40 then
+                    X._stuckSamples = X._stuckSamples or {}
+                    table.insert(X._stuckSamples, {t = tick(), p = pos})
+                    while #X._stuckSamples > 0 and tick() - X._stuckSamples[1].t > 3.2 do table.remove(X._stuckSamples, 1) end
+                    local old = X._stuckSamples[1]
+                    local moved = old and (pos - old.p).Magnitude or 999
+                    local escaping = (X._escapeUntil or 0) > tick() or (X._reverseUntil or 0) > tick()
+                    if old and tick() - old.t >= 2.8 and moved < 40 and not escaping then
                         X._stuckCount = (X._stuckCount or 0) + 1
-                        dbg("sail", "STUCK #" .. X._stuckCount .. " (moved <40 studs in 3s)", true)
                         local te = getgenv().xSern_tikiExit
                         local inSluice = te and te.needsExit and te.needsExit(pos)
                         local seatedFor = tick() - (X._seatedAt or 0)
-                        if X._stuckCount >= 3 and not inSluice and seatedFor > 12 then
-                            X._reverseUntil = tick() + 1.5
-                            X._dDir_sea, X._dDir_levi, X._dDir_frozen = nil, nil, nil
+                        dbg("sail", "STUCK #" .. X._stuckCount .. " (moved " .. math.floor(moved) .. " studs in 3s)", true)
+                        if not inSluice and seatedFor > 12 then
+                            X._escapeTries = (X._escapeTries or 0) + 1
+                            X._escapeAvoid = X._escapeAvoid or {}
+                            local look = engine.CFrame.LookVector
+                            table.insert(X._escapeAvoid, Vector3.new(look.X, 0, look.Z).Unit)  -- the heading that just failed
+                            local dir, c = escapeScan(b, pos, BoatHack.sailTarget, X._escapeAvoid)
+                            if not dir then X._escapeAvoid = {}; dir, c = escapeScan(b, pos, BoatHack.sailTarget, {}) end
+                            if dir then
+                                local dur = ({5, 8, 12})[math.min(X._escapeTries, 3)]
+                                X._reverseUntil = tick() + 1.5
+                                X._escapePoint = pos + dir * math.min(c, 500)
+                                X._escapeUntil = tick() + 1.5 + dur
+                                X._dDir_sea, X._dDir_levi, X._dDir_frozen = nil, nil, nil
+                                BoatHack._avoidSide = nil
+                                dbg("sail", string.format("ESCAPE try %d: reverse 1.5s, then %ds toward open water %s (clear %.0f studs)",
+                                    X._escapeTries, dur, X.ser(X._escapePoint), c), true)
+                            else
+                                X._reverseUntil = tick() + 2.5
+                                dbg("sail", "ESCAPE: no open heading found, reversing 2.5s", true)
+                            end
+                            X._stuckSamples = {}
                         end
-                    else
+                    elseif moved >= 40 and not escaping then
                         X._stuckCount = 0
+                        if (X._lastGoodMove or 0) == 0 then X._lastGoodMove = tick() end
+                        if tick() - X._lastGoodMove > 10 then X._escapeTries, X._escapeAvoid, X._escapePoint = 0, {}, nil end
                     end
+                    if moved < 40 then X._lastGoodMove = 0 end
                 end
             end
-        else
-            X._lastBoatPos = nil
-            X._stuckCount = 0
         end
-    end
-end))
+    end))
+end
 trackThread(task.spawn(function() while not X.Killed do task.wait(2.5) if F.AutoDodge and alive() then pcall(function() CommE:FireServer("Dodge", nil, 30, true, workspace:GetServerTimeNow()) end) end end end))
 trackThread(task.spawn(function() while not X.Killed do task.wait(1) if F.AutoStats then autoStats() end end end))
 -- auto secret levels loop (every 5s)
