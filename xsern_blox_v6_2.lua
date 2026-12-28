@@ -5037,9 +5037,12 @@ local Fluent = (function()
                 function o:OnChanged(fn) o._cb = fn; task.spawn(fn, o.Value); return o end
                 btn.MouseButton1Click:Connect(function()
                     if list then close(); return end
+                    -- only one dropdown open at a time
+                    if Lib._openDD and Lib._openDD ~= close then pcall(Lib._openDD) end
+                    Lib._openDD = close
                     local h = math.min(#o.Values, 7) * 20
                     list = new("ScrollingFrame", {BackgroundColor3 = C.panel, BorderSizePixel = 0, ZIndex = 50,
-                        Position = UDim2.fromOffset(btn.AbsolutePosition.X, btn.AbsolutePosition.Y + 22 + (gui.IgnoreGuiInset and 0 or 0)),
+                        Position = UDim2.fromOffset(btn.AbsolutePosition.X - gui.AbsolutePosition.X, btn.AbsolutePosition.Y - gui.AbsolutePosition.Y + 22),
                         Size = UDim2.fromOffset(160, 0), ClipsDescendants = true, CanvasSize = UDim2.fromOffset(0, #o.Values * 20), ScrollBarThickness = 3, ScrollBarImageColor3 = C.line, Parent = gui},
                         {new("UIListLayout", {})})
                     stroke(list)
@@ -5075,6 +5078,17 @@ local Fluent = (function()
                     end
                 end)
                 page:GetPropertyChangedSignal("CanvasPosition"):Connect(close)
+                -- click anywhere outside the list (or its button) closes it
+                table.insert(Lib._conns, UIS2.InputBegan:Connect(function(inp)
+                    if not list then return end
+                    if inp.UserInputType ~= Enum.UserInputType.MouseButton1 and inp.UserInputType ~= Enum.UserInputType.Touch then return end
+                    local m = Vector2.new(inp.Position.X, inp.Position.Y)  -- same space as AbsolutePosition
+                    local function inside(g)
+                        local p, sz = g.AbsolutePosition, g.AbsoluteSize
+                        return m.X >= p.X and m.X <= p.X + sz.X and m.Y >= p.Y and m.Y <= p.Y + sz.Y
+                    end
+                    if not inside(list) and not inside(btn) then close() end
+                end))
                 main:GetPropertyChangedSignal("Visible"):Connect(close)
                 paint()
                 Lib.Options[id] = o
