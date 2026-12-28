@@ -1972,7 +1972,7 @@ local function hookInputModule()
                         local spd = 0
                         pcall(function() local v = engine.AssemblyLinearVelocity; spd = Vector3.new(v.X, 0, v.Z).Magnitude end)
                         local LEN = 700
-                        if tick() - P.at > 0.15 then
+                        if tick() - P.at > 0.2 then
                             P.at = tick()
                             local map = workspace:FindFirstChild("Map")
                             local rp = RaycastParams.new()
@@ -2002,6 +2002,20 @@ local function hookInputModule()
                                                 if inst.Transparency >= 0.9 or (not inst.CanCollide and not isScen) then ok = false end
                                             end
                                             if ok then best = math.min(best, (h.Position - o).Magnitude) end
+                                        end
+                                    end
+                                end
+                                -- LAND PROBE: beaches/flat islands give no wall hit (normal points up), so also cast DOWN
+                                -- along the heading every 50 studs; ground at/above the waterline = land at that distance
+                                for dstep = 25, best, 50 do
+                                    local o = Vector3.new(cur.X, waterY + 150, cur.Z) + dir * dstep
+                                    local h = workspace:Raycast(o, Vector3.new(0, -200, 0), rp)
+                                    if h and h.Instance and h.Position.Y > waterY - 3 then
+                                        local inst = h.Instance
+                                        local nm = inst.Name:lower()
+                                        local invisible = inst:IsA("BasePart") and inst.Transparency >= 0.9
+                                        if not (invisible or nm:find("water") or nm:find("ocean") or nm:find("zone") or nm:find("collider")) then
+                                            best = math.min(best, dstep); break
                                         end
                                     end
                                 end
