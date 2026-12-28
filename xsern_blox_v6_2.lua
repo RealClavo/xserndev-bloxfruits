@@ -2420,7 +2420,12 @@ local function hookInputModule()
     -- (decoded -1..1) so the game's own encodeAxis keeps the wire format correct. sample() stays original.
     local function computeAxes()
         local throttle, steer = 127, 0
-        if (X._reverseUntil or 0) > tick() then return -1, 0 end  -- back straight off a rock (escape phase 1)
+        if (X._reverseUntil or 0) > tick() then
+            -- back straight off a rock (escape phase 1) - but never onto a rock behind the stern
+            local RP = BoatHack._rpath
+            if RP and RP.rear and RP.rear < 40 then return 0, 0 end
+            return -1, 0
+        end
         if BoatHack.sailTarget and BoatHack.autoSteer then
             local b = myBoat()
             if b then
@@ -2683,6 +2688,8 @@ local function hookInputModule()
                                 if P.cPos then
                                     local dx, dz = cur.X - P.cPos.X, cur.Z - P.cPos.Z
                                     if dx * dx + dz * dz > 9 then P.course = math.atan2(dz, dx) end
+                                    -- signed speed along the heading (negative = going backwards)
+                                    P.vSigned = (dx * flat.X + dz * flat.Z) / math.max(now - P.cT, 0.01)
                                 end
                                 P.cPos, P.cT = cur, now
                             end
@@ -2852,15 +2859,25 @@ local function hookInputModule()
                             P.goalDist = math.sqrt((gx0 - cur.X) ^ 2 + (gz0 - cur.Z) ^ 2)
                         end
                         local front = P.clear[idxOf(flat)] or LEN
+                        -- room behind the stern (going backwards blind put the stern on a rock in the Monte Carlo test)
+                        local rear = ((P.clearRaw and P.clearRaw[idxOf(Vector3.new(-flat.X, 0, -flat.Z))]) or LEN) - halfLen
+                        P.rear = rear
+                        local vS = P.vSigned or spd
                         local s = P.steerS or 0
                         P.lastS = s
                         local ang = s * math.pi / 4  -- computeAxes turns this into steer = s * 127
-                        -- full throttle while a clear path exists; coast when none does; brake only right before contact
-                        local thr = P.boxed and (P.brake and -127 or 0) or 127
-                        if front < 25 and not P.revUntil then P.revUntil = now + 3 end
+                        -- full throttle while a clear path exists; coast when none does; brake only right before contact,
+                        -- only while still moving forward, and only with room behind
+                        local thr = 127
+                        if P.boxed then thr = (P.brake and vS > 25 and rear > 40) and -127 or 0 end
+                        if front < 25 and not P.revUntil and rear > 60 then P.revUntil = now + 3 end
                         if P.revUntil then
-                            if now < P.revUntil and front < 90 then thr = -127; ang = 0; P.lastS = 0 else P.revUntil = nil end
+                            if now < P.revUntil and front < 90 and rear > 40 then thr = -127; ang = 0; P.lastS = 0 else P.revUntil = nil end
                         end
+                        -- the route only predicts FORWARD motion: going backwards, or boxed in and (almost) standing still,
+                        -- the rudder stays straight - turning there swings the stern onto rocks (Monte Carlo runs A54/H58).
+                        -- Getting out of a box is the stuck escape's job (it checks the room behind the stern too).
+                        if vS < -5 or (P.boxed and vS < 20) then ang = 0; P.lastS = 0 end
                         if (X._pathLog or 0) + 2 < now then
                             X._pathLog = now
                             dbg("sail", string.format("ROUTE %s | goal %.0f studs | front=%.0f spd=%.0f rocks=%d turn=%.0f°/s%s -> thr=%d",
