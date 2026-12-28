@@ -953,7 +953,7 @@ X.stepToward = function(r, target, speed, dt, lookAt)
 end
 X.seaMoveSpeed = function()
     -- slow while going up to retreat and while coming back down after it
-    if X._retreating or X._returning then return S.RetreatMoveSpeed or 60 end
+    if X._returning then return S.RetreatMoveSpeed or 60 end
     return 250
 end
 -- SEA FLOOR GUARD: every frame while a sea mode runs and you are NOT seated in a boat, the player can never be
@@ -975,10 +975,31 @@ do
         local hoverY = sy + (S.SeaHoverHeight or 40)
         -- LOW-HP RETREAT: hold far above the sea, out of reach of fish / crew / beasts, until healed
         if X._retreating then
-            X._retreatPos = X._retreatPos or Vector3.new(r.Position.X, sy + (S.SeaRetreatHeight or 500), r.Position.Z)
+            if not X._retreatPos then
+                -- escape AWAY from the nearest enemy as well as up: gunners / crew keep shooting while we climb
+                local away = Vector3.zero
+                local bestD
+                for _, v in safeEnemies() do
+                    local er = v:FindFirstChild("HumanoidRootPart")
+                    if er then
+                        local d = (er.Position - r.Position).Magnitude
+                        if d < 400 and (not bestD or d < bestD) then bestD = d; away = Vector3.new(r.Position.X - er.Position.X, 0, r.Position.Z - er.Position.Z) end
+                    end
+                end
+                away = away.Magnitude > 1 and away.Unit * 350 or Vector3.zero
+                X._retreatPos = Vector3.new(r.Position.X + away.X, sy + (S.SeaRetreatHeight or 500), r.Position.Z + away.Z)
+            end
             X._seaFightAt = tick()  -- keeps the sit-lock off
             if h.SeatPart then pcall(function() h.Sit = false end) end
-            X.stepToward(r, X._retreatPos, S.RetreatMoveSpeed or 60, dt)
+            -- the ESCAPE is fast (dying in range of gunners was the bug: 60 studs/s kept us in fire ~5 s);
+            -- only the last part of the climb and the way back down are slow
+            local distLeft = (X._retreatPos - r.Position).Magnitude
+            local spd = distLeft > 120 and (S.RetreatEscapeSpeed or 300) or (S.RetreatMoveSpeed or 60)
+            X.stepToward(r, X._retreatPos, spd, dt)
+            if (X._retreatLog or 0) + 1 < tick() then
+                X._retreatLog = tick()
+                dbg("sea", string.format("RETREAT hp=%.0f/%.0f y=%.0f left=%.0f", h.Health, h.MaxHealth, r.Position.Y - sy, distLeft), true)
+            end
             return
         end
         -- hold the fight hover point (fresh within 0.6 s)
@@ -5666,6 +5687,7 @@ Tabs.Sea:AddToggle("SeaRetreat",{Title="Low-HP retreat during sea fights (keeps 
 Tabs.Sea:AddSlider("SeaRetreatHP",{Title="Retreat at HP %", Default=35, Min=10, Max=80, Rounding=0}):OnChanged(function(v) S.SeaRetreatHP=v end); S.SeaRetreatHP=35
 Tabs.Sea:AddSlider("SeaResumeHP",{Title="Resume at HP %", Default=70, Min=40, Max=100, Rounding=0}):OnChanged(function(v) S.SeaResumeHP=v end); S.SeaResumeHP=70
 Tabs.Sea:AddSlider("SeaRetreatHeight",{Title="Retreat height above sea (studs)", Default=500, Min=80, Max=600, Rounding=0}):OnChanged(function(v) S.SeaRetreatHeight=v end); S.SeaRetreatHeight=500
+Tabs.Sea:AddSlider("RetreatEscapeSpeed",{Title="Retreat escape speed (studs/s, out of enemy range)", Default=300, Min=100, Max=600, Rounding=0}):OnChanged(function(v) S.RetreatEscapeSpeed=v end); S.RetreatEscapeSpeed=300
 Tabs.Sea:AddSlider("RetreatMoveSpeed",{Title="Retreat / return move speed (studs/s)", Default=60, Min=20, Max=200, Rounding=0}):OnChanged(function(v) S.RetreatMoveSpeed=v end); S.RetreatMoveSpeed=60
 Tabs.Sea:AddSlider("BeastPunchDelay",{Title="Sea beast punch delay (ms)", Default=50, Min=10, Max=300, Rounding=0}):OnChanged(function(v) S.BeastPunchDelay=v/1000 end); S.BeastPunchDelay=0.05
 Tabs.Sea:AddSlider("FishPunchDelay",{Title="Fish punch delay (ms) - sharks/piranhas/terrorshark", Default=25, Min=10, Max=300, Rounding=0}):OnChanged(function(v) S.FishPunchDelay=v/1000 end); S.FishPunchDelay=0.025
