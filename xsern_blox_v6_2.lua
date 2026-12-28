@@ -936,12 +936,29 @@ X.aboveWater = function(pos)
     local minY = X.seaY() + (S.SeaHoverHeight or 40)
     return Vector3.new(pos.X, math.max(pos.Y, minY), pos.Z)
 end
+-- SMOOTH SEA MOVES: move the root toward a point at a capped speed instead of snapping (snaps glitch the
+-- character). Retreat up and the way back down use the slow speed; normal fight tracking a faster one.
+X.stepToward = function(r, target, speed, dt, lookAt)
+    local p = r.Position
+    local d = target - p
+    local step = speed * math.min(dt or 0.016, 0.1)
+    local np = d.Magnitude <= step and target or (p + d.Unit * step)
+    if lookAt and (lookAt - np).Magnitude > 0.5 then r.CFrame = CFrame.lookAt(np, lookAt)
+    else r.CFrame = CFrame.new(np) * (r.CFrame - p) end
+    r.AssemblyLinearVelocity = Vector3.zero
+    return d.Magnitude <= step
+end
+X.seaMoveSpeed = function()
+    -- slow while going up to retreat and while coming back down after it
+    if X._retreating or X._returning then return S.RetreatMoveSpeed or 60 end
+    return 250
+end
 -- SEA FLOOR GUARD: every frame while a sea mode runs and you are NOT seated in a boat, the player can never be
 -- below the surface. Catches dash/lunge skills, gravity between ticks and tweens that aim at diving fish.
 -- X._seaHover (+ X._seaHoverAt) = current fish-fight hover point: held every frame instead of every loop tick.
 do
     local lastWarn = 0
-    trackConn(RunService.Heartbeat:Connect(function()
+    trackConn(RunService.Heartbeat:Connect(function(dt)
         if X.Killed then return end
         if not (F.AutoSeaEvent or F.AutoLeviathanOnly or F.AutoFrozenDim or F.AutoRetrieveHeart or F.AutoM1SeaBeast) then X._seaHover = nil return end
         local c = LP.Character; local r = c and c:FindFirstChild("HumanoidRootPart"); local h = c and c:FindFirstChildOfClass("Humanoid")
@@ -955,17 +972,15 @@ do
         local hoverY = sy + (S.SeaHoverHeight or 40)
         -- LOW-HP RETREAT: hold far above the sea, out of reach of fish / crew / beasts, until healed
         if X._retreating then
-            X._retreatPos = X._retreatPos or Vector3.new(r.Position.X, sy + (S.SeaRetreatHeight or 400), r.Position.Z)
+            X._retreatPos = X._retreatPos or Vector3.new(r.Position.X, sy + (S.SeaRetreatHeight or 500), r.Position.Z)
             X._seaFightAt = tick()  -- keeps the sit-lock off
             if h.SeatPart then pcall(function() h.Sit = false end) end
-            r.CFrame = CFrame.new(X._retreatPos) * (r.CFrame - r.Position)
-            r.AssemblyLinearVelocity = Vector3.zero
+            X.stepToward(r, X._retreatPos, S.RetreatMoveSpeed or 60, dt)
             return
         end
         -- hold the fight hover point (fresh within 0.6 s)
         if X._seaHover and tick() - (X._seaHoverAt or 0) < 0.6 then
-            r.CFrame = CFrame.new(X._seaHover) * (r.CFrame - r.Position)
-            r.AssemblyLinearVelocity = Vector3.zero
+            X.stepToward(r, X._seaHover, X.seaMoveSpeed(), dt)
             return
         end
         if r.Position.Y < sy + 4 then
@@ -1246,15 +1261,14 @@ local function seaBeastM1(sb)
     local _, r = getChar()
     if not r then return false end
     local offset = Vector3.new(0, S.SeaHoverHeight or 40, 6)
-    local lock = RunService.Heartbeat:Connect(function()
+    local lock = RunService.Heartbeat:Connect(function(dt)
         local _, r2, h2 = getChar()
         if r2 and sb and sb.Parent and root.Parent and not X._retreating then
             -- fight flag refreshed every frame: the sit-lock re-seated the player 3 s into long beast fights
             X._seaFightAt = tick()
             local hp = X.aboveWater(root.Position + offset)
             X._seaHover, X._seaHoverAt = hp, tick()
-            r2.CFrame = CFrame.lookAt(hp, root.Position)
-            r2.AssemblyLinearVelocity = Vector3.new()
+            if X.stepToward(r2, hp, X.seaMoveSpeed(), dt, root.Position) then X._returning = false end
         end
         if h2 then h2.PlatformStand = true end
     end)
@@ -2594,12 +2608,13 @@ X.fishPunch = function(target)
         skills = function() return F.SeaUseSkills ~= false end, gap = function() return S.SkillGap or 0.6 end})
     local hitWeapon = (F.SeaWeapon == nil or F.SeaWeapon == "All") and (F.SeaM1Weapon or "Melee") or F.SeaWeapon
     h.PlatformStand = true
-    local lock = RunService.Heartbeat:Connect(function()
+    local lock = RunService.Heartbeat:Connect(function(dt)
         local _, r2 = getChar()
         if r2 and tr.Parent and hum.Health > 0 and not X._retreating then
             local hp = hoverPos()
             X._seaHover = hp; X._seaHoverAt = tick(); X._seaFightAt = tick()
-            r2.CFrame = CFrame.lookAt(hp, tr.Position); r2.AssemblyLinearVelocity = Vector3.zero; r2.AssemblyAngularVelocity = Vector3.zero
+            if X.stepToward(r2, hp, X.seaMoveSpeed(), dt, tr.Position) then X._returning = false end
+            r2.AssemblyAngularVelocity = Vector3.zero
         end
     end)
     local t0 = tick()
@@ -2638,12 +2653,12 @@ X.crewPunch = function(target)
         skills = function() return F.SeaUseSkills ~= false end, gap = function() return S.SkillGap or 0.6 end})
     local hitWeapon = (F.SeaWeapon == nil or F.SeaWeapon == "All") and (F.SeaM1Weapon or "Melee") or F.SeaWeapon
     h.PlatformStand = true
-    local lock = RunService.Heartbeat:Connect(function()
+    local lock = RunService.Heartbeat:Connect(function(dt)
         local _, r2 = getChar()
         if r2 and tr.Parent and hum.Health > 0 and not X._retreating then
             local hp = hoverPos()
             X._seaHover = hp; X._seaHoverAt = tick(); X._seaFightAt = tick()
-            r2.CFrame = CFrame.lookAt(hp, tr.Position); r2.AssemblyLinearVelocity = Vector3.zero
+            if X.stepToward(r2, hp, X.seaMoveSpeed(), dt, tr.Position) then X._returning = false end
         end
     end)
     local t0 = tick()
@@ -2670,13 +2685,14 @@ task.spawn(function()
             if X._retreating then X._retreating, X._retreatPos = false, nil end
         else
             local pct = h.Health / h.MaxHealth * 100
-            if not X._retreating and pct <= (S.SeaRetreatHP or 25) then
+            if not X._retreating and pct <= (S.SeaRetreatHP or 35) then
                 X._retreating, X._retreatPos = true, nil
                 stopTween()
-                dbg("sea", string.format("RETREAT: HP %.0f%% <= %d%% - holding above the sea until %d%%", pct, S.SeaRetreatHP or 25, S.SeaResumeHP or 60), true)
+                dbg("sea", string.format("RETREAT: HP %.0f%% <= %d%% - holding above the sea until %d%%", pct, S.SeaRetreatHP or 35, S.SeaResumeHP or 70), true)
                 notify("Sea", string.format("Low HP (%.0f%%) - retreating up", pct), 4)
-            elseif X._retreating and pct >= (S.SeaResumeHP or 60) then
+            elseif X._retreating and pct >= (S.SeaResumeHP or 70) then
                 X._retreating, X._retreatPos = false, nil
+                X._returning = true  -- the next fight lock brings us down slowly, then speeds up
                 dbg("sea", string.format("RETREAT over: HP %.0f%% - back to fighting/sailing", pct), true)
             end
         end
@@ -5623,9 +5639,10 @@ end)
 Tabs.Sea:AddSlider("CrewHoverHeight",{Title="Ship crew: hover height above crew", Default=30, Min=3, Max=40, Rounding=0}):OnChanged(function(v) S.CrewHoverHeight=v end); S.CrewHoverHeight=30
 Tabs.Sea:AddSlider("CrewPunchDelay",{Title="Ship crew punch delay (ms)", Default=25, Min=10, Max=300, Rounding=0}):OnChanged(function(v) S.CrewPunchDelay=v/1000 end); S.CrewPunchDelay=0.025
 Tabs.Sea:AddToggle("SeaRetreat",{Title="Low-HP retreat during sea fights (keeps you alive)", Default=true}):OnChanged(function(v) F.SeaRetreat=v end); F.SeaRetreat=true
-Tabs.Sea:AddSlider("SeaRetreatHP",{Title="Retreat at HP %", Default=25, Min=10, Max=80, Rounding=0}):OnChanged(function(v) S.SeaRetreatHP=v end); S.SeaRetreatHP=25
-Tabs.Sea:AddSlider("SeaResumeHP",{Title="Resume at HP %", Default=60, Min=40, Max=100, Rounding=0}):OnChanged(function(v) S.SeaResumeHP=v end); S.SeaResumeHP=60
-Tabs.Sea:AddSlider("SeaRetreatHeight",{Title="Retreat height above sea (studs)", Default=400, Min=80, Max=600, Rounding=0}):OnChanged(function(v) S.SeaRetreatHeight=v end); S.SeaRetreatHeight=400
+Tabs.Sea:AddSlider("SeaRetreatHP",{Title="Retreat at HP %", Default=35, Min=10, Max=80, Rounding=0}):OnChanged(function(v) S.SeaRetreatHP=v end); S.SeaRetreatHP=35
+Tabs.Sea:AddSlider("SeaResumeHP",{Title="Resume at HP %", Default=70, Min=40, Max=100, Rounding=0}):OnChanged(function(v) S.SeaResumeHP=v end); S.SeaResumeHP=70
+Tabs.Sea:AddSlider("SeaRetreatHeight",{Title="Retreat height above sea (studs)", Default=500, Min=80, Max=600, Rounding=0}):OnChanged(function(v) S.SeaRetreatHeight=v end); S.SeaRetreatHeight=500
+Tabs.Sea:AddSlider("RetreatMoveSpeed",{Title="Retreat / return move speed (studs/s)", Default=60, Min=20, Max=200, Rounding=0}):OnChanged(function(v) S.RetreatMoveSpeed=v end); S.RetreatMoveSpeed=60
 Tabs.Sea:AddSlider("BeastPunchDelay",{Title="Sea beast punch delay (ms)", Default=50, Min=10, Max=300, Rounding=0}):OnChanged(function(v) S.BeastPunchDelay=v/1000 end); S.BeastPunchDelay=0.05
 Tabs.Sea:AddSlider("FishPunchDelay",{Title="Fish punch delay (ms) - sharks/piranhas/terrorshark", Default=25, Min=10, Max=300, Rounding=0}):OnChanged(function(v) S.FishPunchDelay=v/1000 end); S.FishPunchDelay=0.025
 Tabs.Sea:AddSlider("SeaHoverHeight",{Title="Hover height above sea target", Default=40, Min=4, Max=60, Rounding=0}):OnChanged(function(v) S.SeaHoverHeight=v end); S.SeaHoverHeight=40
