@@ -4406,7 +4406,7 @@ local Fluent = (function()
 
         local main = new("CanvasGroup", {Name = "Main", GroupTransparency = 0, BackgroundColor3 = C.bg, BorderSizePixel = 0, AnchorPoint = Vector2.new(0.5, 0.5),
             Position = UDim2.new(0.5, 0, 0.5, 0), Size = UDim2.fromOffset(660, 480), Parent = gui})
-        stroke(main)
+        local mainStroke = stroke(main)
         new("Frame", {BackgroundColor3 = C.accent, BorderSizePixel = 0, Size = UDim2.new(1, 0, 0, 2), Parent = main})
         local side = new("ScrollingFrame", {BackgroundColor3 = C.bg, BorderSizePixel = 0, Position = UDim2.fromOffset(0, 2), Size = UDim2.new(0, 120, 1, -2),
             ScrollBarThickness = 2, ScrollBarImageColor3 = C.line, CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y, Parent = main},
@@ -4452,9 +4452,12 @@ local Fluent = (function()
             local tok = animTok
             if v then
                 main.Visible = true
+                -- the border UIStroke renders outside the CanvasGroup, so it gets its own matching tween
                 tw(main, FADE, {GroupTransparency = 0}, Enum.EasingStyle.Sine)
+                tw(mainStroke, FADE, {Transparency = 0}, Enum.EasingStyle.Sine)
             else
                 tw(main, FADE, {GroupTransparency = 1}, Enum.EasingStyle.Sine)
+                tw(mainStroke, FADE, {Transparency = 1}, Enum.EasingStyle.Sine)
                 task.delay(FADE, function() if animTok == tok then main.Visible = false end end)
             end
             xline.Visible = not v
