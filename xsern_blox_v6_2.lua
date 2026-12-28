@@ -499,6 +499,17 @@ local function rotationAttack(pos)
     pcall(function() VIM:SendKeyEvent(true, k, false, game); task.wait(0.05); VIM:SendKeyEvent(false, k, false, game) end)
 end
 getgenv().xSern_nativeAttackSet = true
+-- single-weapon native attack (mastery): M1 click aimed at the target + this weapon's skill keys, no weapon switching
+getgenv().xSern_nativeSingle = function(pos, useSkills)
+    nativeM1(pos)
+    if useSkills and (X._mSkillAt or 0) + (S.SkillGap or 0.6) < tick() then
+        X._mSkillAt = tick()
+        X._mSkillIdx = (X._mSkillIdx or 0) % #SkillKeys + 1
+        aimAt(pos)
+        local k = SkillKeys[X._mSkillIdx]
+        pcall(function() VIM:SendKeyEvent(true, k, false, game); task.wait(0.05); VIM:SendKeyEvent(false, k, false, game) end)
+    end
+end
 getgenv().xSern_nativeAttack = function(pos)
     if (F.SeaWeapon or "All") == "All" then rotationAttack(pos) return end
     nativeM1(pos); nativeSkills(pos)
@@ -605,8 +616,18 @@ do
     equipByTooltip(tip)
     local target = findEnemy(mob) or nearestEnemy(300, mob)
     if target and target:FindFirstChild("HumanoidRootPart") then
-        tween(target.HumanoidRootPart.Position + Vector3.new(0, S.AttackHeight or 20, S.AttackOffset or 6), S.TweenSpeed or 170)
-        if dist(target.HumanoidRootPart) <= (S.AttackRange or 80) then attackNearby() end
+        local ranged = (weapon == "Gun" or weapon == "Fruit")
+        -- guns/fruit: stand off to the side and a bit up so the shot has a clear line; melee/sword: hover as before
+        local off = ranged and Vector3.new(0, S.MasteryRangedHeight or 8, S.MasteryRangedDist or 22) or Vector3.new(0, S.AttackHeight or 20, S.AttackOffset or 6)
+        tween(target.HumanoidRootPart.Position + off, S.TweenSpeed or 170)
+        if dist(target.HumanoidRootPart) <= (S.AttackRange or 80) then
+            if ranged then
+                -- VERIFIED U31: guns fire via RE/ShootGunEvent from the game's own mouse-aim path, not RegisterHit
+                getgenv().xSern_nativeSingle(target.HumanoidRootPart.Position, F.MasterySkills ~= false)
+            else
+                attackNearby()
+            end
+        end
     else
         local pos = MasteryPos[mob]
         if pos then dbg("mastery","to " .. mob .. " for " .. weapon, true); tweenWait(pos, S.TweenSpeed or 170) end
@@ -3899,7 +3920,7 @@ trackThread(task.spawn(function()
         if F.AutoProspector and alive() then safe("prospector", getgenv().xSern_autoProspector) end
     end
 end))
-task.spawn(redeem)
+-- auto-redeem at start removed (v6.5): use Main > Redeem All Codes
 
 --==[ LAIRS — Update 31 Cave Dungeons ]==--
 -- VERIFIED (xsern_full_re 2026-12-27): Controllers/CaveEntryController.lua, Modules/CaveDungeon.lua
@@ -4867,6 +4888,8 @@ Tabs.Mastery:AddButton({Title="Refresh mob list (after changing sea)", Callback=
     masteryMobDD:SetValues(vals)
     Fluent:Notify({Title="Mastery", Content=(#vals - 1) .. " mobs found in " .. World.Current(), Duration=4})
 end})
+Tabs.Mastery:AddToggle("MasterySkills",{Title="Gun/Fruit: also use skills Z-F", Default=true}):OnChanged(function(v) F.MasterySkills=v end); F.MasterySkills=true
+Tabs.Mastery:AddSlider("MasteryRangedDist",{Title="Gun/Fruit distance from mob", Default=22, Min=8, Max=60, Rounding=0}):OnChanged(function(v) S.MasteryRangedDist=v end); S.MasteryRangedDist=22
 Tabs.Mastery:AddDropdown("MasteryWeapon",{Title="Weapon to grind", Values={"Melee","Sword","Gun","Fruit"}, Default="Melee", Multi=false}):OnChanged(function(v) F.MasteryWeapon=v end); F.MasteryWeapon="Melee"
 Tabs.Mastery:AddToggle("AutoMastery",{Title="Auto Mastery Farm", Default=false}):OnChanged(function(v)
     F.AutoMastery=v
