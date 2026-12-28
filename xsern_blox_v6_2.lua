@@ -2109,6 +2109,16 @@ local function hookInputModule()
                         end
                         -- the boat only turns while it has way on: low throttle (45) made it stand still with full
                         -- rudder in open water (log: open 24/24, front 700, thr 45, look unchanged for 15 s)
+                        -- BACK-OFF HYSTERESIS: once the bow is at a rock, keep reversing until there is real room (or 3 s);
+                        -- the log showed reverse 2 s / forward 2 s into the same rock over and over
+                        if front < 25 and not P.revUntil then P.revUntil = tick() + 3 end
+                        if P.revUntil then
+                            if tick() < P.revUntil and front < math.max(need * 0.6, 90) then
+                                thr = -127
+                            else
+                                P.revUntil = nil
+                            end
+                        end
                         if thr > 0 then
                             if front < 25 then thr = -127                     -- bow at a rock: back straight off
                             elseif front < need * 0.5 then thr = 70           -- close: slow down but keep way on to turn
@@ -4312,9 +4322,9 @@ do
                     local moved = old and (pos - old.p).Magnitude or 999
                     local escaping = (X._escapeUntil or 0) > tick() or (X._reverseUntil or 0) > tick()
                     -- a boat that stands still because we're fighting or not at the helm isn't stuck
-                    local _, _, hh = getChar()
-                    local atHelm = hh and hh.SeatPart ~= nil
-                    if tick() - (X._seaFightAt or 0) < 5 or not atHelm then X._stuckSamples = {}; old = nil end
+                    -- (no SeatPart check: Blox boats seat via ServerSeat, so SeatPart is often nil even at the helm,
+                    --  which silently disabled stuck detection)
+                    if tick() - (X._seaFightAt or 0) < 5 or X._retreating then X._stuckSamples = {}; old = nil end
                     if old and tick() - old.t >= 2.8 and moved < 40 and not escaping then
                         X._stuckCount = (X._stuckCount or 0) + 1
                         local te = getgenv().xSern_tikiExit
