@@ -1240,7 +1240,11 @@ local function seaBeastM1(sb)
     local lock = RunService.Heartbeat:Connect(function()
         local _, r2, h2 = getChar()
         if r2 and sb and sb.Parent and root.Parent then
-            r2.CFrame = CFrame.new(X.aboveWater(root.Position + offset))
+            -- fight flag refreshed every frame: the sit-lock re-seated the player 3 s into long beast fights
+            X._seaFightAt = tick()
+            local hp = X.aboveWater(root.Position + offset)
+            X._seaHover, X._seaHoverAt = hp, tick()
+            r2.CFrame = CFrame.lookAt(hp, root.Position)
             r2.AssemblyLinearVelocity = Vector3.new()
         end
         if h2 then h2.PlatformStand = true end
@@ -1248,13 +1252,27 @@ local function seaBeastM1(sb)
     -- M1 spam: RegisterAttack per punch
     local maxTime = 60  -- max 1 min per beast
     local t0 = tick()
-    while sb and sb.Parent and (sbHealth(sb) or 0) > 0 and (tick() - t0) < maxTime and not X.Killed do
-        X._beastAtk = X._beastAtk or getgenv().xSern_newAttacker("sea_beast", {allowKey = X.seaKeyAllowed, 
-            weapon = function() return F.SeaWeapon or "All" end, m1 = function() return F.SeaM1Weapon or "Melee" end,
-            skills = function() return F.SeaUseSkills ~= false end, gap = function() return S.SkillGap or 0.6 end})
-        pcall(X._beastAtk.hit, root.Position)
-        task.wait(S.RaidPunchDelay or 0.05)
+    X._beastAtk = X._beastAtk or getgenv().xSern_newAttacker("sea_beast", {allowKey = X.seaKeyAllowed, noM1 = true,
+        weapon = function() return F.SeaWeapon or "All" end, m1 = function() return F.SeaM1Weapon or "Melee" end,
+        skills = function() return F.SeaUseSkills ~= false end, gap = function() return S.SkillGap or 0.6 end})
+    local hitWeapon = (F.SeaWeapon == nil or F.SeaWeapon == "All") and (F.SeaM1Weapon or "Melee") or F.SeaWeapon
+    local hp0, underSince = sbHealth(sb), nil
+    local running = function() return F.AutoSeaEvent or F.AutoM1SeaBeast end
+    while sb and sb.Parent and (sbHealth(sb) or 0) > 0 and (tick() - t0) < maxTime and not X.Killed and running() do
+        -- VERIFIED from the live log: attrs HealthEnabled=false + Act="Under" while the beast is submerged
+        -- (no damage possible). Wait above it; give up after 10 s so sharks etc. aren't ignored.
+        if sb:GetAttribute("HealthEnabled") == false then
+            underSince = underSince or tick()
+            if tick() - underSince > 10 then dbg("sea", sb.Name .. " stays under water - leaving it", true); break end
+        else
+            underSince = nil
+            equipByTooltip(hitWeapon)
+            pcall(X.hitModel, sb)  -- damage path that lands from hover height (same as Fish Punch)
+            if F.SeaUseSkills ~= false then pcall(X._beastAtk.hit, root.Position) end
+        end
+        task.wait(S.BeastPunchDelay or 0.05)
     end
+    X.probe("seafight", "beast %s hp %s -> %s (%.0fs)", sb.Name, tostring(hp0), tostring(sbHealth(sb)), tick() - t0)
     lock:Disconnect()
     if h and h.Parent then h.PlatformStand = false end
     task.spawn(ensureSeated)  -- back to the helm after the fight
@@ -2411,6 +2429,9 @@ end
 -- GOD MODE: immortal char + immortal boat
 local godConn
 local function startGodMode()
+    -- DISABLED (v6.6): health/boat-HP writes are client-side only (the server owns both), so it never protected
+    -- anything; disabling the Dead state only desynced the client when the server killed us. Kept as a no-op.
+    do return end
     if godConn then return end
     godConn = RunService.Heartbeat:Connect(function()
         if not (F.AutoSeaEvent or F.AutoLeviathanOnly or F.AutoFrozenDim or F.AutoRetrieveHeart) then return end
@@ -2524,7 +2545,7 @@ X.crewPunch = function(target)
     local hum = target:FindFirstChildOfClass("Humanoid"); local tr = target:FindFirstChild("HumanoidRootPart")
     if not hum or not tr or hum.Health <= 0 then return end
     local function hoverPos()
-        local p = tr.Position + Vector3.new(0, S.CrewHoverHeight or 15, 0)
+        local p = tr.Position + Vector3.new(0, S.CrewHoverHeight or 30, 0)
         local floor = X.seaY() + 4
         local ceil = X.seaY() + 120  -- decks are never higher; stops any chase-climb loop
         return Vector3.new(p.X, math.clamp(p.Y, floor, ceil), p.Z)
@@ -2621,49 +2642,44 @@ local function autoSeaEvent()
     dbg("sea", "autoSeaEvent tick: level=" .. (F.SeaLevel or 3) .. " boat=" .. tostring(myBoat() ~= nil), true)
     -- STAGE 0: boat HP reset runs in its own watcher thread (see BOAT HP WATCHER); pause while it works
     if X._boatResetting then task.wait(0.5) return end
-    -- STAGE 0.5: per-category high-level priority (Leviathan, Prehistoric, etc.)
-    local hlTarget, hlCat = findHighLevelTarget()
-    if hlTarget then
-        dbg("sea","HIGH LEVEL [" .. hlCat .. "]: " .. hlTarget.Name, true)
-        if hlTarget.Parent and hlTarget.Parent.Name == "SeaBeasts" then
-            tpToSeaBeast(hlTarget); task.wait(0.5); seaBeastM1(hlTarget)
-        elseif hlTarget:FindFirstChild("HumanoidRootPart") then
-            tween(hlTarget.HumanoidRootPart.Position + Vector3.new(0, 30, 10), S.TweenSpeed or 170)
-            if dist(hlTarget.HumanoidRootPart) <= 100 then equipByTooltip(F.RaidWeapon or "Melee"); attackNearby(250, "native") end
-        end
-        return
+    -- STAGE 1: hunt active target. Every target must be near the BOAT (not just the player): chasing a fish
+    -- or beast across the map left the boat >2500 studs behind -> myBoat() = nil -> a new boat got bought.
+    local SEA_RANGE = 1500
+    local bAnchor do local b0 = myBoat(); local e0 = b0 and pickBoatPivot(b0); bAnchor = e0 and e0.Position end
+    local function inRange(part)
+        if not part then return false end
+        local ref = bAnchor
+        if not ref then local _, r0 = getChar(); ref = r0 and r0.Position end
+        if not ref then return false end
+        return (Vector3.new(part.Position.X, 0, part.Position.Z) - Vector3.new(ref.X, 0, ref.Z)).Magnitude <= SEA_RANGE
     end
-    -- STAGE 1: hunt active target
+    local function nearestEnemy(match)
+        local best, bd
+        for _, v in safeEnemies() do
+            local r0 = v:FindFirstChild("HumanoidRootPart"); local h0 = v:FindFirstChildOfClass("Humanoid")
+            if r0 and h0 and h0.Health > 0 and match(v.Name, v.Name:lower()) and inRange(r0) then
+                local d = dist(r0)
+                if not bd or d < bd then best, bd = v, d end
+            end
+        end
+        return best
+    end
+    local function beastOfTier(tier)
+        local v = findSeaBeastByTier(tier)
+        return v and inRange(sbRoot(v)) and v or nil
+    end
     local checks = {
-        {F.SeaEvt_Beast1, function() return findSeaBeastByTier(1) end},
-        {F.SeaEvt_Beast2, function() return findSeaBeastByTier(2) end},
-        {F.SeaEvt_Beast3, function() return findSeaBeastByTier(3) end},
-        {F.SeaEvt_Terror,  function() return findEnemyContains("Terror") end},
-        {F.SeaEvt_Shark,   function()
-            for _, v in safeEnemies() do
-                local n = v.Name:lower()
-                if n:find("shark") and not n:find("terror") and v:FindFirstChild("Humanoid") and v.Humanoid.Health > 0 and dist(v:FindFirstChild("HumanoidRootPart")) < 2500 then return v end
-            end end},
-        {F.SeaEvt_Piranha, function() return findEnemyContains("Piranha") end},
-        {F.SeaEvt_PirateShip, kind = "crew", function()  -- Ship Raid: crew on enemy boats (seen in game: "Pirate Helmsman [Lv. 2000]", "Pirate Gunner …")
-            local best, bd
-            for _, v in safeEnemies() do
-                local n = v.Name
-                local r0 = v:FindFirstChild("HumanoidRootPart"); local h0 = v:FindFirstChild("Humanoid")
-                if r0 and h0 and h0.Health > 0 and (n:find("Helmsman") or n:find("^Pirate ")) then
-                    local d = dist(r0)
-                    if d < 2500 and (not bd or d < bd) then best, bd = v, d end
-                end
-            end
-            return best end},
-        {F.SeaEvt_Ghost, kind = "crew", function()  -- ShipRaid: crew of haunted/raid ships are Enemies near us
-            for _, v in safeEnemies() do
-                local n = v.Name:lower()
-                -- seen in game (U31 ghost ship): "Fish Crew Member [Lv. 2000]"
-                if (n:find("crew") or n:find("ship") or n:find("ghost") or n:find("haunt") or n:find("raider") or n:find("deckhand")) and v:FindFirstChild("Humanoid")
-                   and v.Humanoid.Health > 0 and dist(v:FindFirstChild("HumanoidRootPart")) < 2500 then return v end
-            end
-            return findGhostShip() end},
+        {F.SeaEvt_Beast1, function() return beastOfTier(1) end},
+        {F.SeaEvt_Beast2, function() return beastOfTier(2) end},
+        {F.SeaEvt_Beast3, function() return beastOfTier(3) end},
+        {F.SeaEvt_Terror,  function() return nearestEnemy(function(_, l) return l:find("terror") ~= nil end) end},
+        {F.SeaEvt_Shark,   function() return nearestEnemy(function(_, l) return l:find("shark") ~= nil and not l:find("terror") end) end},
+        {F.SeaEvt_Piranha, function() return nearestEnemy(function(_, l) return l:find("piranha") ~= nil end) end},
+        -- Ship Raid crew (seen in game: "Pirate Helmsman [Lv. 2000]", "Pirate Gunner …")
+        {F.SeaEvt_PirateShip, kind = "crew", function() return nearestEnemy(function(n) return n:find("Helmsman") ~= nil or n:find("^Pirate ") ~= nil end) end},
+        -- Ghost ship crew (seen in game: "Fish Crew Member [Lv. 2000]"); the hull itself is not a target
+        {F.SeaEvt_Ghost, kind = "crew", function() return nearestEnemy(function(_, l)
+            return (l:find("crew") or l:find("ghost") or l:find("haunt") or l:find("raider") or l:find("deckhand")) ~= nil end) end},
     }
     for _, c in checks do
         if c[1] then
@@ -2695,24 +2711,9 @@ local function autoSeaEvent()
                     -- FISH PUNCH (own feature, modelled on the raid punch but separate): lock above the fish every
                     -- frame (clamped above the sea surface), PlatformStand, own attacker + own delay slider.
                     X.fishPunch(target)
-                else
-                    tpToSeaBeast(target)
                 end
                 return
             end
-        end
-    end
-    -- STAGE 2: high level event
-    if F.SeaEvt_HighLevel then
-        local hasHigh, name = hasHighLevelEventActive()
-        if hasHigh then
-            dbg("sea","HIGH LEVEL: " .. name, true)
-            local t = findEnemyContains(name)
-            if t and t:FindFirstChild("HumanoidRootPart") then
-                tween(t.HumanoidRootPart.Position + Vector3.new(0, 30, 10), S.TweenSpeed or 170)
-                if dist(t.HumanoidRootPart) <= 100 then equipByTooltip(); attackNearby(250, "native") end
-            end
-            return
         end
     end
     -- STAGE 3: ensure boat
@@ -5515,8 +5516,9 @@ Tabs.Sea:AddToggle("SeaUseSkills",{Title="Use skills at sea (only the keys ticke
 Tabs.Sea:AddDropdown("SeaSkillKeys",{Title="Sea skill keys (untick transform moves)", Values={"Z","X","C","V","F"}, Multi=true, Default={}}):OnChanged(function(set)
     for _, k in {"Z", "X", "C", "V", "F"} do F["SeaKey_" .. k] = set and set[k] == true end
 end)
-Tabs.Sea:AddSlider("CrewHoverHeight",{Title="Ship crew: hover height above crew", Default=15, Min=3, Max=40, Rounding=0}):OnChanged(function(v) S.CrewHoverHeight=v end); S.CrewHoverHeight=15
+Tabs.Sea:AddSlider("CrewHoverHeight",{Title="Ship crew: hover height above crew", Default=30, Min=3, Max=40, Rounding=0}):OnChanged(function(v) S.CrewHoverHeight=v end); S.CrewHoverHeight=30
 Tabs.Sea:AddSlider("CrewPunchDelay",{Title="Ship crew punch delay (ms)", Default=25, Min=10, Max=300, Rounding=0}):OnChanged(function(v) S.CrewPunchDelay=v/1000 end); S.CrewPunchDelay=0.025
+Tabs.Sea:AddSlider("BeastPunchDelay",{Title="Sea beast punch delay (ms)", Default=50, Min=10, Max=300, Rounding=0}):OnChanged(function(v) S.BeastPunchDelay=v/1000 end); S.BeastPunchDelay=0.05
 Tabs.Sea:AddSlider("FishPunchDelay",{Title="Fish punch delay (ms) - sharks/piranhas/terrorshark", Default=25, Min=10, Max=300, Rounding=0}):OnChanged(function(v) S.FishPunchDelay=v/1000 end); S.FishPunchDelay=0.025
 Tabs.Sea:AddSlider("SeaHoverHeight",{Title="Hover height above sea target", Default=40, Min=4, Max=60, Rounding=0}):OnChanged(function(v) S.SeaHoverHeight=v end); S.SeaHoverHeight=40
 -- removed: PatrolRadius + BoatSitDelay sliders (auto now, sea level handles radius)
@@ -5578,6 +5580,9 @@ local function stopAllSailMode()
     X._launched = false
     X._patrolIdx = 0
     X._sitLockPaused = false
+    -- fight state: release the hover lock and physics lock
+    X._seaHover, X._seaFightAt, X._escapePoint, X._escapeUntil, X._reverseUntil = nil, 0, nil, 0, 0
+    do local _, _, h = getChar(); if h then pcall(function() h.PlatformStand = false end) end end
     dbg("sail","ALL SAIL MODES STOPPED - cleaned up",true)
 end
 
@@ -5615,7 +5620,7 @@ Tabs.Sea:AddToggle("AutoM1SeaBeast",{Title="Auto M1 Sea Beasts", Default=false})
 -- AUTO M1 LOOP: continuously finds and attacks sea beasts
 trackThread(task.spawn(function()
     while not X.Killed do
-        if F.AutoM1SeaBeast and alive() then
+        if F.AutoM1SeaBeast and alive() and not (F.AutoSeaEvent or F.AutoLeviathanOnly or F.AutoFrozenDim or F.AutoRetrieveHeart) then
             local sb = findAnySeaBeast() or findSeaBeastByTier(3) or findSeaBeastByTier(2) or findSeaBeastByTier(1)
             if sb and (sbHealth(sb) or 0) > 0 then
                 pcall(function() tpToSeaBeast(sb); task.wait(0.3); seaBeastM1(sb) end)
