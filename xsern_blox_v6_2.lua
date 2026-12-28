@@ -4977,7 +4977,13 @@ local Fluent = (function()
             function tab:AddDropdown(id, d)
                 local f = row(24)
                 f.ZIndex = 2
-                local o = {Values = d.Values or {}, Value = d.Default, Type = "Dropdown"}
+                local o = {Values = d.Values or {}, Value = d.Default, Type = "Dropdown", Multi = d.Multi == true}
+                if o.Multi then
+                    -- Multi: Value = set {key=true}; Default may be a list or a set
+                    local set = {}
+                    if type(d.Default) == "table" then for k, v in d.Default do if type(k) == "number" then set[v] = true elseif v then set[k] = true end end end
+                    o.Value = set
+                end
                 label(d.Title or id, 12, C.sub, FONT, {Parent = f, Size = UDim2.new(1, -170, 1, 0), TextTruncate = Enum.TextTruncate.AtEnd})
                 local btn = new("TextButton", {BackgroundColor3 = C.box, BorderSizePixel = 0, AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, 0, 0.5, 0),
                     Size = UDim2.fromOffset(160, 20), Text = "", AutoButtonColor = false, Parent = f})
@@ -4992,8 +4998,27 @@ local Fluent = (function()
                     tw(l, 0.12, {Size = UDim2.fromOffset(160, 0)})
                     task.delay(0.13, function() if l.Parent then l:Destroy() end end)
                 end
-                local function paint() cur.Text = o.Value ~= nil and tostring(o.Value) or "—" end
-                function o:SetValue(v) o.Value = v; paint(); close(); if o._cb then task.spawn(o._cb, v) end end
+                local function paint()
+                    if o.Multi then
+                        local on = {}
+                        for _, v in o.Values do if o.Value[v] then on[#on + 1] = tostring(v) end end
+                        cur.Text = #on > 0 and table.concat(on, ", ") or "none"
+                    else
+                        cur.Text = o.Value ~= nil and tostring(o.Value) or "—"
+                    end
+                end
+                function o:SetValue(v)
+                    if o.Multi then
+                        -- accepts a set, a list, or a saved "Z,X,C" string
+                        local set = {}
+                        if type(v) == "string" then for k in v:gmatch("[^,%s]+") do set[k] = true end
+                        elseif type(v) == "table" then for k, x in v do if type(k) == "number" then set[x] = true elseif x then set[k] = true end end end
+                        o.Value = set; paint()
+                        if o._cb then task.spawn(o._cb, set) end
+                        return
+                    end
+                    o.Value = v; paint(); close(); if o._cb then task.spawn(o._cb, v) end
+                end
                 function o:SetValues(vs) o.Values = vs or {}; close() end
                 function o:OnChanged(fn) o._cb = fn; task.spawn(fn, o.Value); return o end
                 btn.MouseButton1Click:Connect(function()
@@ -5007,10 +5032,32 @@ local Fluent = (function()
                     tw(list, 0.18, {Size = UDim2.fromOffset(160, h)})
                     for _, v in o.Values do
                         local it = new("TextButton", {BackgroundColor3 = C.panel, BorderSizePixel = 0, Size = UDim2.new(1, 0, 0, 20), Text = "", ZIndex = 51, AutoButtonColor = false, Parent = list})
+                        if o.Multi then
+                            -- checkbox row: stays open, click toggles
+                            local bx = new("Frame", {BackgroundColor3 = o.Value[v] and C.accent or C.box, BorderSizePixel = 0, AnchorPoint = Vector2.new(0, 0.5),
+                                Position = UDim2.new(0, 6, 0.5, 0), Size = UDim2.fromOffset(12, 12), ZIndex = 52, Parent = it})
+                            local bst = stroke(bx); bst.Color = o.Value[v] and C.accent or Color3.fromRGB(58, 58, 58)
+                            local ck = new("Frame", {BackgroundTransparency = 1, Size = UDim2.fromOffset(12, 12), ZIndex = 53, Parent = bx})
+                            local cks = new("UIScale", {Scale = o.Value[v] and 1 or 0, Parent = ck})
+                            drawCheck(ck, Color3.new(1, 1, 1), 54)
+                            local lb = label(tostring(v), 11, o.Value[v] and C.text or C.sub, FONT, {Parent = it, ZIndex = 52, Size = UDim2.new(1, -28, 1, 0), Position = UDim2.fromOffset(24, 0), TextTruncate = Enum.TextTruncate.AtEnd})
+                            it.MouseEnter:Connect(function() tw(it, 0.12, {BackgroundColor3 = C.row}) end)
+                            it.MouseLeave:Connect(function() tw(it, 0.12, {BackgroundColor3 = C.panel}) end)
+                            it.MouseButton1Click:Connect(function()
+                                local set = table.clone(o.Value); set[v] = not set[v] or nil
+                                o.Value = set; paint()
+                                tw(bx, 0.15, {BackgroundColor3 = set[v] and C.accent or C.box})
+                                tw(bst, 0.15, {Color = set[v] and C.accent or Color3.fromRGB(58, 58, 58)})
+                                tw(cks, 0.18, {Scale = set[v] and 1 or 0}, Enum.EasingStyle.Back)
+                                tw(lb, 0.15, {TextColor3 = set[v] and C.text or C.sub})
+                                if o._cb then task.spawn(o._cb, set) end
+                            end)
+                        else
                         label(tostring(v), 11, v == o.Value and C.accent or C.sub, FONT, {Parent = it, ZIndex = 52, Size = UDim2.new(1, -12, 1, 0), Position = UDim2.fromOffset(6, 0), TextTruncate = Enum.TextTruncate.AtEnd})
                         it.MouseEnter:Connect(function() tw(it, 0.12, {BackgroundColor3 = C.row}) end)
                         it.MouseLeave:Connect(function() tw(it, 0.12, {BackgroundColor3 = C.panel}) end)
                         it.MouseButton1Click:Connect(function() o:SetValue(v) end)
+                        end
                     end
                 end)
                 page:GetPropertyChangedSignal("CanvasPosition"):Connect(close)
@@ -5437,9 +5484,9 @@ Tabs.Sea:AddToggle("SeaEvt_Piranha",{Title="Piranhas", Default=false}):OnChanged
 Tabs.Sea:AddDropdown("SeaWeapon",{Title="Sea fight weapon (All = skills of all 4)", Values={"All","Melee","Blox Fruit","Sword","Gun"}, Default="All", Multi=false}):OnChanged(function(v) F.SeaWeapon=v end); F.SeaWeapon="All"
 Tabs.Sea:AddDropdown("SeaM1Weapon",{Title="M1 weapon in All mode", Values={"Melee","Sword"}, Default="Melee", Multi=false}):OnChanged(function(v) F.SeaM1Weapon=v end); F.SeaM1Weapon="Melee"
 Tabs.Sea:AddToggle("SeaUseSkills",{Title="Use skills at sea (only the keys ticked below)", Default=false}):OnChanged(function(v) F.SeaUseSkills=v end); F.SeaUseSkills=false
-for _, k in {"Z", "X", "C", "V", "F"} do
-    Tabs.Sea:AddToggle("SeaKey_" .. k, {Title="   Sea skill " .. k .. " (untick transform moves)", Default=false}):OnChanged(function(v) F["SeaKey_" .. k] = v end); F["SeaKey_" .. k] = false
-end
+Tabs.Sea:AddDropdown("SeaSkillKeys",{Title="Sea skill keys (untick transform moves)", Values={"Z","X","C","V","F"}, Multi=true, Default={}}):OnChanged(function(set)
+    for _, k in {"Z", "X", "C", "V", "F"} do F["SeaKey_" .. k] = set and set[k] == true end
+end)
 Tabs.Sea:AddSlider("CrewHoverHeight",{Title="Ship crew: hover height above crew", Default=15, Min=3, Max=40, Rounding=0}):OnChanged(function(v) S.CrewHoverHeight=v end); S.CrewHoverHeight=15
 Tabs.Sea:AddSlider("CrewPunchDelay",{Title="Ship crew punch delay (ms)", Default=25, Min=10, Max=300, Rounding=0}):OnChanged(function(v) S.CrewPunchDelay=v/1000 end); S.CrewPunchDelay=0.025
 Tabs.Sea:AddSlider("FishPunchDelay",{Title="Fish punch delay (ms) - sharks/piranhas/terrorshark", Default=25, Min=10, Max=300, Rounding=0}):OnChanged(function(v) S.FishPunchDelay=v/1000 end); S.FishPunchDelay=0.025
@@ -5922,7 +5969,10 @@ local function saveConfig()
     local out = {}
     for id, opt in pairs(Fluent.Options or {}) do
         local ok, v = pcall(function() return opt.Value end)
-        if ok and (type(v) == "boolean" or type(v) == "number" or type(v) == "string") then out[id] = v end
+        if ok and opt.Multi and type(v) == "table" then
+            local ks = {}; for k, on in v do if on then ks[#ks + 1] = tostring(k) end end
+            table.sort(ks); out[id] = table.concat(ks, ",")
+        elseif ok and (type(v) == "boolean" or type(v) == "number" or type(v) == "string") then out[id] = v end
     end
     writefile(CFG_FILE, HttpService:JSONEncode(out))
     Fluent:Notify({Title="Config", Content="saved " .. CFG_FILE, Duration=4})
