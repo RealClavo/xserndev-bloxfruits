@@ -954,7 +954,7 @@ X.stepToward = function(r, target, speed, dt, lookAt)
 end
 X.seaMoveSpeed = function()
     -- slow while going up to retreat and while coming back down after it
-    if X._returning then return S.RetreatMoveSpeed or 60 end
+    if X._returning then return S.RetreatMoveSpeed or 100 end
     return 250
 end
 -- SEA FLOOR GUARD: every frame while a sea mode runs and you are NOT seated in a boat, the player can never be
@@ -1002,7 +1002,7 @@ do
             -- the ESCAPE is fast (dying in range of gunners was the bug: 60 studs/s kept us in fire ~5 s);
             -- only the last part of the climb and the way back down are slow
             local distLeft = (X._retreatPos - r.Position).Magnitude
-            local spd = distLeft > 120 and (S.RetreatEscapeSpeed or 100) or (S.RetreatMoveSpeed or 60)
+            local spd = distLeft > 120 and (S.RetreatEscapeSpeed or 300) or (S.RetreatMoveSpeed or 100)
             pcall(stopTween)
             X.stepToward(r, X._retreatPos, spd, dt)
             r.AssemblyAngularVelocity = Vector3.zero
@@ -5756,8 +5756,8 @@ Tabs.Sea:AddToggle("SeaRetreat",{Title="Low-HP retreat during sea fights (keeps 
 Tabs.Sea:AddSlider("SeaRetreatHP",{Title="Retreat at HP %", Default=35, Min=10, Max=80, Rounding=0}):OnChanged(function(v) S.SeaRetreatHP=v end); S.SeaRetreatHP=35
 Tabs.Sea:AddSlider("SeaResumeHP",{Title="Resume at HP %", Default=70, Min=40, Max=100, Rounding=0}):OnChanged(function(v) S.SeaResumeHP=v end); S.SeaResumeHP=70
 Tabs.Sea:AddSlider("SeaRetreatHeight",{Title="Retreat height above sea (studs)", Default=500, Min=80, Max=600, Rounding=0}):OnChanged(function(v) S.SeaRetreatHeight=v end); S.SeaRetreatHeight=500
-Tabs.Sea:AddSlider("RetreatEscapeSpeed",{Title="Retreat escape speed (studs/s, out of enemy range)", Default=100, Min=30, Max=600, Rounding=0}):OnChanged(function(v) S.RetreatEscapeSpeed=v end); S.RetreatEscapeSpeed=100
-Tabs.Sea:AddSlider("RetreatMoveSpeed",{Title="Retreat / return move speed (studs/s)", Default=60, Min=20, Max=200, Rounding=0}):OnChanged(function(v) S.RetreatMoveSpeed=v end); S.RetreatMoveSpeed=60
+Tabs.Sea:AddSlider("RetreatEscapeSpeed",{Title="Retreat escape speed (studs/s, out of enemy range)", Default=300, Min=100, Max=600, Rounding=0}):OnChanged(function(v) S.RetreatEscapeSpeed=v end); S.RetreatEscapeSpeed=300
+Tabs.Sea:AddSlider("RetreatMoveSpeed",{Title="Retreat / return move speed (studs/s)", Default=100, Min=20, Max=200, Rounding=0}):OnChanged(function(v) S.RetreatMoveSpeed=v end); S.RetreatMoveSpeed=100
 Tabs.Sea:AddSlider("BeastPunchDelay",{Title="Sea beast punch delay (ms)", Default=50, Min=10, Max=300, Rounding=0}):OnChanged(function(v) S.BeastPunchDelay=v/1000 end); S.BeastPunchDelay=0.05
 Tabs.Sea:AddSlider("FishPunchDelay",{Title="Fish punch delay (ms) - sharks/piranhas/terrorshark", Default=25, Min=10, Max=300, Rounding=0}):OnChanged(function(v) S.FishPunchDelay=v/1000 end); S.FishPunchDelay=0.025
 Tabs.Sea:AddSlider("SeaHoverHeight",{Title="Hover height above sea target", Default=40, Min=4, Max=60, Rounding=0}):OnChanged(function(v) S.SeaHoverHeight=v end); S.SeaHoverHeight=40
