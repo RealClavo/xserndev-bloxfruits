@@ -1258,20 +1258,19 @@ local function safePatrolPos(target)
 end
 -- BOAT HEALTH CHECK
 local function boatHealth(b)
+    -- VERIFIED (ShipHud.lua health() / ShipClient.lua): hull HP = boat.Humanoid.Value  (a ValueBase NAMED "Humanoid",
+    -- not a Humanoid instance), max = boat:GetAttribute("MaxHealth") (falls back to Value, like the game does)
     b = b or myBoat()
     if not b then return nil, nil end
-    -- Boats carry a Health IntValue or NumberValue (confirmed via recon: Ship 2500/2500)
-    for _, v in b:GetDescendants() do
-        if (v:IsA("IntValue") or v:IsA("NumberValue")) and
-           (v.Name == "Health" or v.Name == "ShipHealth" or v.Name == "Hull") then
-            local maxv = v:GetAttribute("Max") or v.Parent:FindFirstChild("MaxHealth")
-            maxv = maxv and (typeof(maxv) == "Instance" and maxv.Value or maxv) or v.Value
-            return v.Value, maxv
+    local hv = b:FindFirstChild("Humanoid")
+    if hv and hv:IsA("ValueBase") then
+        local v = tonumber(hv.Value)
+        if v then
+            local mx = tonumber(b:GetAttribute("MaxHealth")) or v
+            return v, mx
         end
     end
-    -- fallback: scan for Humanoid (some boats)
-    local h = b:FindFirstChildWhichIsA("Humanoid", true)
-    if h then return h.Health, h.MaxHealth end
+    if hv and hv:IsA("Humanoid") then return hv.Health, hv.MaxHealth end
     return nil, nil
 end
 
@@ -1550,7 +1549,7 @@ local function dangerSailTarget(uiLevel, boatPos, tag)
     if cur == want then
         local lo = X._dLo[want] or v0
         local hi = X._dLo[want + 1]
-        goalV = hi and (lo + hi) / 2 or (lo + (S.DangerDepth or 2500))
+        goalV = hi and (lo + hi) / 2 or (lo + (S.DangerDepth or 10000))
     end
     X._dGoal = goalV
     local key = "_dDir_" .. tag
@@ -2269,6 +2268,49 @@ trackConn(LP.CharacterAdded:Connect(function(c)
     X._lastBoat = nil
 end))
 
+--==[ BOAT HP WATCHER ]==--
+-- Runs independent of the sea loop so it also fires during fights / Leviathan / long sails.
+-- Reset = leave the low boat, go to the Boat Dealer, buy F.BoatType again, sit at the helm.
+-- UNVERIFIED: whether the server despawns the old boat on a new BuyBoat (logged as old_boat_gone=...)
+task.spawn(function()
+    while task.wait(0.5) do
+        if X.Killed then break end
+        local sailing = F.AutoSeaEvent or F.AutoLeviathanOnly or F.AutoFrozenDim or F.AutoRetrieveHeart
+        if F.BoatHPReset and sailing and not X._boatResetting then
+            local b = myBoat()
+            local hp, mx = boatHealth(b)
+            if b and hp and mx and mx > 0 then
+                local pct = hp / mx * 100
+                local th = F.BoatHPThreshold or 25
+                if pct > 0 and pct <= th and (X._boatResetAt or 0) + 20 < tick() then
+                    X._boatResetting = true; X._boatResetAt = tick()
+                    local ok, err = pcall(function()
+                        dbg("boatreset", string.format("hull %d/%d (%.0f%%) <= %d%% -> resetting boat", hp, mx, pct, th), true)
+                        notify("Boat", string.format("Hull %.0f%% — resetting boat", pct), 5)
+                        if getgenv().xSern_WASDMacro then pcall(getgenv().xSern_WASDMacro.clearTarget) end
+                        releaseAllKeys(); stopTween()
+                        local _, _, h = getChar()
+                        if h then pcall(function() h.Sit = false; h.Jump = true end) end
+                        task.wait(0.4)
+                        buyBoat(F.BoatType or "Guardian")
+                        local nb = myBoat(); local nhp, nmx = boatHealth(nb)
+                        dbg("boatreset", string.format("after rebuy: boat=%s hp=%s/%s new=%s old_boat_gone=%s",
+                            nb and nb.Name or "none", tostring(nhp), tostring(nmx), tostring(nb ~= nil and nb ~= b), tostring(b.Parent == nil)), true)
+                        notify("Boat", nb and nb ~= b and "New boat ready" or "Rebuy failed — check log [boatreset]", 5)
+                        U.sendHook("Boat reset", string.format("hull %.0f%% -> rebought %s", pct, tostring(F.BoatType)), 15158332)
+                    end)
+                    if not ok then dbg("ERR", "boatreset: " .. tostring(err), true) end
+                    X._lastBoat = tick()
+                    X._boatResetting = false
+                elseif X.logAllowed and (X._boatHpLog or 0) + 10 < tick() then
+                    X._boatHpLog = tick()
+                    dbg("boatreset", string.format("hull %d/%d (%.0f%%), reset at <= %d%%", hp, mx, pct, th), false)
+                end
+            end
+        end
+    end
+end)
+
 local function autoSeaEvent()
     do  -- PROBE: everything sea-related near the boat (names are what we still need to verify)
         local b0 = myBoat(); local e0 = b0 and pickBoatPivot(b0)
@@ -2286,24 +2328,8 @@ local function autoSeaEvent()
             table.concat(near, ","), table.concat(sbn, ","), table.concat(sen, ","))
     end
     dbg("sea", "autoSeaEvent tick: level=" .. (F.SeaLevel or 3) .. " boat=" .. tostring(myBoat() ~= nil), true)
-    -- STAGE 0: BOAT HP MONITOR - reset if critical (strict: require real HP values)
-    if F.BoatHPReset then
-        local hp, mx = boatHealth()
-        if hp and mx and mx > 100 and hp >= 0 then  -- strict guard: no false triggers
-            local pct = (hp / mx) * 100
-            local th = F.BoatHPThreshold or 25
-            if pct <= th and pct > 0 then  -- 0% likely means detection failed, skip
-                dbg("sea","BOAT HP " .. math.floor(pct) .. "% <= " .. th .. "% RESET", true)
-                getgenv().xSern_WASDMacro.clearTarget()
-                destroyMyBoat()
-                tryBuyBoatByName(F.BoatType or "Guardian")  -- server replaces the existing boat
-                X._lastBoat = tick()
-                U.sendHook("Boat reset", "boat HP " .. math.floor(pct) .. "% -> rebought", 15158332)
-                task.wait(1)
-                return
-            end
-        end
-    end
+    -- STAGE 0: boat HP reset runs in its own watcher thread (see BOAT HP WATCHER); pause while it works
+    if X._boatResetting then task.wait(0.5) return end
     -- STAGE 0.5: per-category high-level priority (Leviathan, Prehistoric, etc.)
     local hlTarget, hlCat = findHighLevelTarget()
     if hlTarget then
@@ -2666,6 +2692,7 @@ local function attackAllLeviathanParts()
 end
 
 local function autoLeviathan()
+    if X._boatResetting then task.wait(0.5) return end
     X.probe("levi", "fog=%s gravity=%.2f inWS=%s parts=%d watcher=%s spy=%s clue=%s danger=L%d harpoonSeat=%s",
         tostring(hasLeviathanFog()), workspace.Gravity, tostring(hasLeviathanInWorkspace()), #findAllLeviathanParts(),
         tostring(findFrozenWatcher() ~= nil), tostring(findSpy() ~= nil), tostring(X._leviClueStage), getDangerLevel(), tostring(findHarpoonSeat() ~= nil))
@@ -5162,7 +5189,7 @@ Tabs.Sea:AddToggle("AutoSeaEvent",{Title="Auto Sail (WASD drive + event hunt)", 
         stopAllSailMode()
     end
 end)
-Tabs.Sea:AddSlider("DangerDepth",{Title="Depth into top zone (field units past entry edge)", Default=2500, Min=0, Max=15000, Rounding=0}):OnChanged(function(v) S.DangerDepth=v end); S.DangerDepth=2500
+Tabs.Sea:AddSlider("DangerDepth",{Title="Depth into top zone (field units past entry edge)", Default=10000, Min=0, Max=15000, Rounding=0}):OnChanged(function(v) S.DangerDepth=v end); S.DangerDepth=10000
 Tabs.Sea:AddSlider("EdgeMargin",{Title="Map edge margin (studs)", Default=2500, Min=500, Max=8000, Rounding=0}):OnChanged(function(v) S.EdgeMargin=v end); S.EdgeMargin=2500
 Tabs.Sea:AddButton({Title="Scan Sea Events", Callback=function()
     local hits = {}
