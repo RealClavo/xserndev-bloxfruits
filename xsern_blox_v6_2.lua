@@ -2386,6 +2386,43 @@ X.fishPunch = function(target)
     X.probe("seafight", "%s done hp=%s depth=%.0f (%.1fs)", target.Name, tostring(hum.Health), tr.Position.Y - X.seaY(), tick() - t0)
 end
 
+--==[ CREW PUNCH (ghost / pirate ship crew) ]==--
+-- Separate from Fish Punch: crew stand on a ship deck, so we hover a short, own height above THEM
+-- (S.CrewHoverHeight, still clamped above the sea surface), own attacker, own delay.
+X.crewPunch = function(target)
+    local hum = target:FindFirstChildOfClass("Humanoid"); local tr = target:FindFirstChild("HumanoidRootPart")
+    if not hum or not tr or hum.Health <= 0 then return end
+    local function hoverPos()
+        local p = tr.Position + Vector3.new(0, S.CrewHoverHeight or 10, 0)
+        local floor = X.seaY() + 4
+        return Vector3.new(p.X, math.max(p.Y, floor), p.Z)
+    end
+    local _, r, h = getChar(); if not r or not h then return end
+    if (r.Position - tr.Position).Magnitude > 60 then X._seaHover = nil; tween(hoverPos(), S.TweenSpeed or 170); task.wait(0.1); return end
+    stopTween()
+    pcall(sethiddenproperty, LP, "SimulationRadius", math.huge)
+    X._crewAtk = X._crewAtk or getgenv().xSern_newAttacker("sea_crew", {
+        weapon = function() return F.SeaWeapon or "All" end, m1 = function() return F.SeaM1Weapon or "Melee" end,
+        skills = function() return F.SeaUseSkills ~= false end, gap = function() return S.SkillGap or 0.6 end})
+    h.PlatformStand = true
+    local lock = RunService.Heartbeat:Connect(function()
+        local _, r2 = getChar()
+        if r2 and tr.Parent and hum.Health > 0 then
+            local hp = hoverPos()
+            X._seaHover = hp; X._seaHoverAt = tick(); X._seaFightAt = tick()
+            r2.CFrame = CFrame.new(hp); r2.AssemblyLinearVelocity = Vector3.zero
+        end
+    end)
+    local t0 = tick()
+    while hum.Health > 0 and tr.Parent and tick() - t0 < 20 and F.AutoSeaEvent and not X.Killed do
+        pcall(X._crewAtk.hit, tr.Position)
+        task.wait(S.CrewPunchDelay or 0.05)
+    end
+    lock:Disconnect()
+    if h.Parent then h.PlatformStand = false end
+    X.probe("seafight", "crew %s done hp=%s (%.1fs)", target.Name, tostring(hum.Health), tick() - t0)
+end
+
 --==[ BOAT HP WATCHER ]==--
 -- Runs independent of the sea loop so it also fires during fights / Leviathan / long sails.
 -- Reset = leave the low boat, go to the Boat Dealer, buy F.BoatType again, sit at the helm.
@@ -2472,7 +2509,7 @@ local function autoSeaEvent()
                 if n:find("shark") and not n:find("terror") and v:FindFirstChild("Humanoid") and v.Humanoid.Health > 0 and dist(v:FindFirstChild("HumanoidRootPart")) < 2500 then return v end
             end end},
         {F.SeaEvt_Piranha, function() return findEnemyContains("Piranha") end},
-        {F.SeaEvt_PirateShip, function()  -- Ship Raid: crew on enemy boats (seen in game: "Pirate Helmsman [Lv. 2000]", "Pirate Gunner …")
+        {F.SeaEvt_PirateShip, kind = "crew", function()  -- Ship Raid: crew on enemy boats (seen in game: "Pirate Helmsman [Lv. 2000]", "Pirate Gunner …")
             local best, bd
             for _, v in safeEnemies() do
                 local n = v.Name
@@ -2483,10 +2520,11 @@ local function autoSeaEvent()
                 end
             end
             return best end},
-        {F.SeaEvt_Ghost,   function()  -- ShipRaid: crew of haunted/raid ships are Enemies near us
+        {F.SeaEvt_Ghost, kind = "crew", function()  -- ShipRaid: crew of haunted/raid ships are Enemies near us
             for _, v in safeEnemies() do
                 local n = v.Name:lower()
-                if (n:find("ship") or n:find("ghost") or n:find("haunt") or n:find("raider") or n:find("deckhand")) and v:FindFirstChild("Humanoid")
+                -- seen in game (U31 ghost ship): "Fish Crew Member [Lv. 2000]"
+                if (n:find("crew") or n:find("ship") or n:find("ghost") or n:find("haunt") or n:find("raider") or n:find("deckhand")) and v:FindFirstChild("Humanoid")
                    and v.Humanoid.Health > 0 and dist(v:FindFirstChild("HumanoidRootPart")) < 2500 then return v end
             end
             return findGhostShip() end},
@@ -2514,6 +2552,9 @@ local function autoSeaEvent()
                     tpToSeaBeast(target)
                     task.wait(0.5)
                     seaBeastM1(target)
+                elseif c.kind == "crew" and target:FindFirstChild("HumanoidRootPart") then
+                    -- CREW PUNCH (own feature): ship crew stand on a deck above the water -> fight them close
+                    X.crewPunch(target)
                 elseif target:FindFirstChild("HumanoidRootPart") then
                     -- FISH PUNCH (own feature, modelled on the raid punch but separate): lock above the fish every
                     -- frame (clamped above the sea surface), PlatformStand, own attacker + own delay slider.
@@ -5214,6 +5255,8 @@ Tabs.Sea:AddToggle("SeaEvt_Piranha",{Title="Piranhas", Default=false}):OnChanged
 Tabs.Sea:AddDropdown("SeaWeapon",{Title="Sea fight weapon (All = skills of all 4)", Values={"All","Melee","Blox Fruit","Sword","Gun"}, Default="All", Multi=false}):OnChanged(function(v) F.SeaWeapon=v end); F.SeaWeapon="All"
 Tabs.Sea:AddDropdown("SeaM1Weapon",{Title="M1 weapon in All mode", Values={"Melee","Sword"}, Default="Melee", Multi=false}):OnChanged(function(v) F.SeaM1Weapon=v end); F.SeaM1Weapon="Melee"
 Tabs.Sea:AddToggle("SeaUseSkills",{Title="Use skills Z/X/C/V/F at sea", Default=false}):OnChanged(function(v) F.SeaUseSkills=v end); F.SeaUseSkills=false
+Tabs.Sea:AddSlider("CrewHoverHeight",{Title="Ship crew: hover height above crew", Default=10, Min=3, Max=40, Rounding=0}):OnChanged(function(v) S.CrewHoverHeight=v end); S.CrewHoverHeight=10
+Tabs.Sea:AddSlider("CrewPunchDelay",{Title="Ship crew punch delay (ms)", Default=50, Min=10, Max=300, Rounding=0}):OnChanged(function(v) S.CrewPunchDelay=v/1000 end); S.CrewPunchDelay=0.05
 Tabs.Sea:AddSlider("FishPunchDelay",{Title="Fish punch delay (ms) - sharks/piranhas/terrorshark", Default=50, Min=10, Max=300, Rounding=0}):OnChanged(function(v) S.FishPunchDelay=v/1000 end); S.FishPunchDelay=0.05
 Tabs.Sea:AddSlider("SeaHoverHeight",{Title="Hover height above sea target", Default=14, Min=4, Max=60, Rounding=0}):OnChanged(function(v) S.SeaHoverHeight=v end); S.SeaHoverHeight=14
 -- removed: PatrolRadius + BoatSitDelay sliders (auto now, sea level handles radius)
