@@ -955,7 +955,7 @@ do
         local hoverY = sy + (S.SeaHoverHeight or 40)
         -- LOW-HP RETREAT: hold far above the sea, out of reach of fish / crew / beasts, until healed
         if X._retreating then
-            X._retreatPos = X._retreatPos or Vector3.new(r.Position.X, sy + (S.SeaRetreatHeight or 250), r.Position.Z)
+            X._retreatPos = X._retreatPos or Vector3.new(r.Position.X, sy + (S.SeaRetreatHeight or 400), r.Position.Z)
             X._seaFightAt = tick()  -- keeps the sit-lock off
             if h.SeatPart then pcall(function() h.Sit = false end) end
             r.CFrame = CFrame.new(X._retreatPos) * (r.CFrame - r.Position)
@@ -2670,12 +2670,12 @@ task.spawn(function()
             if X._retreating then X._retreating, X._retreatPos = false, nil end
         else
             local pct = h.Health / h.MaxHealth * 100
-            if not X._retreating and pct <= (S.SeaRetreatHP or 35) then
+            if not X._retreating and pct <= (S.SeaRetreatHP or 15) then
                 X._retreating, X._retreatPos = true, nil
                 stopTween()
-                dbg("sea", string.format("RETREAT: HP %.0f%% <= %d%% - holding above the sea until %d%%", pct, S.SeaRetreatHP or 35, S.SeaResumeHP or 90), true)
+                dbg("sea", string.format("RETREAT: HP %.0f%% <= %d%% - holding above the sea until %d%%", pct, S.SeaRetreatHP or 15, S.SeaResumeHP or 60), true)
                 notify("Sea", string.format("Low HP (%.0f%%) - retreating up", pct), 4)
-            elseif X._retreating and pct >= (S.SeaResumeHP or 90) then
+            elseif X._retreating and pct >= (S.SeaResumeHP or 60) then
                 X._retreating, X._retreatPos = false, nil
                 dbg("sea", string.format("RETREAT over: HP %.0f%% - back to fighting/sailing", pct), true)
             end
@@ -5622,10 +5622,10 @@ Tabs.Sea:AddDropdown("SeaSkillKeys",{Title="Sea skill keys (untick transform mov
 end)
 Tabs.Sea:AddSlider("CrewHoverHeight",{Title="Ship crew: hover height above crew", Default=30, Min=3, Max=40, Rounding=0}):OnChanged(function(v) S.CrewHoverHeight=v end); S.CrewHoverHeight=30
 Tabs.Sea:AddSlider("CrewPunchDelay",{Title="Ship crew punch delay (ms)", Default=25, Min=10, Max=300, Rounding=0}):OnChanged(function(v) S.CrewPunchDelay=v/1000 end); S.CrewPunchDelay=0.025
-Tabs.Sea:AddToggle("SeaRetreat",{Title="Low-HP retreat during sea fights (keeps you alive)", Default=false}):OnChanged(function(v) F.SeaRetreat=v end)
-Tabs.Sea:AddSlider("SeaRetreatHP",{Title="Retreat at HP %", Default=35, Min=10, Max=80, Rounding=0}):OnChanged(function(v) S.SeaRetreatHP=v end); S.SeaRetreatHP=35
-Tabs.Sea:AddSlider("SeaResumeHP",{Title="Resume at HP %", Default=90, Min=40, Max=100, Rounding=0}):OnChanged(function(v) S.SeaResumeHP=v end); S.SeaResumeHP=90
-Tabs.Sea:AddSlider("SeaRetreatHeight",{Title="Retreat height above sea (studs)", Default=250, Min=80, Max=600, Rounding=0}):OnChanged(function(v) S.SeaRetreatHeight=v end); S.SeaRetreatHeight=250
+Tabs.Sea:AddToggle("SeaRetreat",{Title="Low-HP retreat during sea fights (keeps you alive)", Default=true}):OnChanged(function(v) F.SeaRetreat=v end); F.SeaRetreat=true
+Tabs.Sea:AddSlider("SeaRetreatHP",{Title="Retreat at HP %", Default=15, Min=10, Max=80, Rounding=0}):OnChanged(function(v) S.SeaRetreatHP=v end); S.SeaRetreatHP=15
+Tabs.Sea:AddSlider("SeaResumeHP",{Title="Resume at HP %", Default=60, Min=40, Max=100, Rounding=0}):OnChanged(function(v) S.SeaResumeHP=v end); S.SeaResumeHP=60
+Tabs.Sea:AddSlider("SeaRetreatHeight",{Title="Retreat height above sea (studs)", Default=400, Min=80, Max=600, Rounding=0}):OnChanged(function(v) S.SeaRetreatHeight=v end); S.SeaRetreatHeight=400
 Tabs.Sea:AddSlider("BeastPunchDelay",{Title="Sea beast punch delay (ms)", Default=50, Min=10, Max=300, Rounding=0}):OnChanged(function(v) S.BeastPunchDelay=v/1000 end); S.BeastPunchDelay=0.05
 Tabs.Sea:AddSlider("FishPunchDelay",{Title="Fish punch delay (ms) - sharks/piranhas/terrorshark", Default=25, Min=10, Max=300, Rounding=0}):OnChanged(function(v) S.FishPunchDelay=v/1000 end); S.FishPunchDelay=0.025
 Tabs.Sea:AddSlider("SeaHoverHeight",{Title="Hover height above sea target", Default=40, Min=4, Max=60, Rounding=0}):OnChanged(function(v) S.SeaHoverHeight=v end); S.SeaHoverHeight=40
