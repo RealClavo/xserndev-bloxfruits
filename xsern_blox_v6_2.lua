@@ -5416,16 +5416,6 @@ Tabs.Sea:AddButton({Title="Scan Sea Events", Callback=function()
 end})
 Tabs.Sea:AddButton({Title="Buy Boat Now", Callback=function() buyBoat(F.BoatType or "Brig2") end})
 Tabs.Sea:AddToggle("AutoM1SeaBeast",{Title="Auto M1 Sea Beasts", Default=false}):OnChanged(function(v) F.AutoM1SeaBeast=v end); F.AutoM1SeaBeast=false
-Tabs.Sea:AddButton({Title="Hunt Sea Beast Now (M1)", Callback=function()
-    local sb = findAnySeaBeast() or findSeaBeastByTier(3) or findSeaBeastByTier(2) or findSeaBeastByTier(1)
-    if sb then
-        task.spawn(function()
-            tpToSeaBeast(sb); task.wait(0.5); seaBeastM1(sb)
-        end)
-    else
-        Fluent:Notify({Title="xSerndev", Content="no sea beast nearby", Duration=3})
-    end
-end})
 -- AUTO M1 LOOP: continuously finds and attacks sea beasts
 trackThread(task.spawn(function()
     while not X.Killed do
