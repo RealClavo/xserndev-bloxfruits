@@ -425,6 +425,7 @@ for _, folder in {RS.Util, RS.Common, RS.Remotes, RS.Assets, RS.FX} do
     end
 end
 local function registerHit(targets, head)
+    X._combatAt = tick()  -- Auto V3 uses this as "in a fight"
     pcall(function() RS.Modules.Net["RE/RegisterAttack"]:FireServer() end)
     pcall(function()
         RS.Modules.Net["RE/RegisterHit"]:FireServer(head, targets, {},
@@ -543,6 +544,7 @@ getgenv().xSern_newAttacker = function(name, cfg)
     local function anyAllowed() for _, k in SkillKeys do if allowed(k) then return true end end return false end
     local function press(k) pcall(function() VIM:SendKeyEvent(true, k, false, game); task.wait(0.05); VIM:SendKeyEvent(false, k, false, game) end) end
     function A.hit(pos)
+        X._combatAt = tick()
         local wsel = cfg.weapon and cfg.weapon() or "Melee"
         local useSkills = cfg.skills and cfg.skills() and anyAllowed()
         if wsel == "All" then
@@ -987,8 +989,26 @@ do
                         if d < 400 and (not bestD or d < bestD) then bestD = d; away = Vector3.new(r.Position.X - er.Position.X, 0, r.Position.Z - er.Position.Z) end
                     end
                 end
+                -- SEA BEASTS: their blast reaches much further than crew/fish, so climb higher (own slider, default 2x)
+                -- and move away from the beast itself (beasts are not in safeEnemies)
+                local beastRoot
+                if X._beastFight and X._beastFight.Parent and tick() - (X._beastFightAt or 0) < 5 then beastRoot = X._beastFight end
+                local sbf = workspace:FindFirstChild("SeaBeasts")
+                if not beastRoot and sbf then
+                    for _, m in sbf:GetChildren() do
+                        local br = m:FindFirstChild("HumanoidRootPart") or (m:IsA("Model") and m.PrimaryPart) or m:FindFirstChildWhichIsA("BasePart", true)
+                        if br and (br.Position - r.Position).Magnitude < 1500 and (not beastRoot or (br.Position - r.Position).Magnitude < (beastRoot.Position - r.Position).Magnitude) then beastRoot = br end
+                    end
+                end
+                local height = S.SeaRetreatHeight or 500
+                if beastRoot then
+                    height = S.SeaBeastRetreatHeight or 1000
+                    local aw = Vector3.new(r.Position.X - beastRoot.Position.X, 0, r.Position.Z - beastRoot.Position.Z)
+                    if aw.Magnitude > 1 then away = aw end
+                end
                 away = away.Magnitude > 1 and away.Unit * 350 or Vector3.zero
-                X._retreatPos = Vector3.new(r.Position.X + away.X, sy + (S.SeaRetreatHeight or 500), r.Position.Z + away.Z)
+                X._retreatPos = Vector3.new(r.Position.X + away.X, sy + height, r.Position.Z + away.Z)
+                dbg("sea", string.format("RETREAT target: %s, %.0f studs above sea", beastRoot and "sea beast nearby" or "normal", height), true)
             end
             X._seaFightAt = tick()  -- keeps the sit-lock off
             -- fully detach: seated chars get dragged back by the seat weld (looked like sinking under the water)
@@ -1300,6 +1320,7 @@ local function seaBeastM1(sb)
         if r2 and sb and sb.Parent and root.Parent and not X._retreating then
             -- fight flag refreshed every frame: the sit-lock re-seated the player 3 s into long beast fights
             X._seaFightAt = tick()
+            X._beastFight, X._beastFightAt = root, tick()  -- retreat uses the sea beast height while this is fresh
             local hp = X.aboveWater(root.Position + offset)
             X._seaHover, X._seaHoverAt = hp, tick()
             if X.stepToward(r2, hp, X.seaMoveSpeed(), dt, root.Position) then X._returning = false end
@@ -1875,6 +1896,472 @@ local function bdbg(tag, msg)
 end
 
 -- A) HOOK Input.sample() to always return max throttle + steer-to-target
+--==[ SEA ROUTE PLANNER (v6.7) ]==--
+-- Grid A* over a 6000 x 6000 stud window around the boat (20-stud cells), built in the background:
+--  * rocks: every Map.SeaScenery part at the waterline, as its real footprint (oriented box)
+--  * islands/docks: every solid Map part that crosses the waterline (GetPartBoundsInBox on a thin slab at sea
+--    level); plain blocks by footprint, meshes/unions/wedges by one down-ray per cell (their exact shape)
+--  * clearance field = EXACT distance from each cell centre to the nearest rock/part box (meshes: distance to their
+--    hit cells): cells closer than half the hull width + 4 are blocked, cells within 100 studs
+--    of anything cost extra, so the route runs through the middle of a passage instead of along a rock
+-- The route is replanned every 0.2 s in its own thread (never inside the input hook); the boat steers at a point on
+-- the route ahead of the bow (pure pursuit) at full throttle.
+do
+    local PL = {grid = nil, path = nil, req = nil, building = false}
+    X.planner = PL
+    local C, R = 20, 3000
+    local G = math.floor(2 * R / C)
+    local SQ2 = math.sqrt(2)
+    local function waterLevel(map)
+        local wb = map and map:FindFirstChild("WaterBase-Plane")
+        return wb and (wb.Position.Y + wb.Size.Y / 2) or X.seaY()
+    end
+    local function skipName(inst)
+        local nm = inst.Name:lower()
+        return nm:find("water") or nm:find("ocean") or nm:find("collider") or nm:find("zone")
+    end
+    -- footprint on the water = the part's two most horizontal axes, flattened (half extents not shrunk: conservative)
+    local function footprint(cf, size)
+        local axes = {{cf.RightVector, size.X / 2}, {cf.UpVector, size.Y / 2}, {cf.LookVector, size.Z / 2}}
+        table.sort(axes, function(a, b) return math.abs(a[1].Y) < math.abs(b[1].Y) end)
+        local out = {}
+        for i = 1, 2 do
+            local v = Vector3.new(axes[i][1].X, 0, axes[i][1].Z)
+            local m = v.Magnitude
+            if m < 1e-3 then v, m = Vector3.new(1, 0, 0), 1 end
+            out[i] = {v.X / m, v.Z / m, axes[i][2]}
+        end
+        return out
+    end
+    local function fpBounds(ox, oz, px, pz, fp, extra)
+        local a, b = fp[1], fp[2]
+        local ea, eb = a[3] + extra, b[3] + extra
+        local ax = math.abs(a[1]) * ea + math.abs(b[1]) * eb
+        local az = math.abs(a[2]) * ea + math.abs(b[2]) * eb
+        return math.max(0, math.floor((px - ax - ox) / C)), math.min(G - 1, math.floor((px + ax - ox) / C)),
+               math.max(0, math.floor((pz - az - oz) / C)), math.min(G - 1, math.floor((pz + az - oz) / C)), ea, eb
+    end
+    -- exact distance from every cell centre (within `reach`) to a box footprint; keeps the minimum per cell
+    local function stampBox(clr, ox, oz, px, pz, fp, reach)
+        local a, b = fp[1], fp[2]
+        local ea, eb = a[3], b[3]
+        local gx0, gx1, gz0, gz1 = fpBounds(ox, oz, px, pz, fp, reach)
+        if gx0 > gx1 or gz0 > gz1 then return 1 end
+        for gz = gz0, gz1 do
+            local dz = oz + (gz + 0.5) * C - pz
+            local row = gz * G + 1
+            for gx = gx0, gx1 do
+                local dx = ox + (gx + 0.5) * C - px
+                local qa = math.abs(dx * a[1] + dz * a[2]) - ea
+                local qb = math.abs(dx * b[1] + dz * b[2]) - eb
+                if qa < 0 then qa = 0 end
+                if qb < 0 then qb = 0 end
+                local d = math.sqrt(qa * qa + qb * qb)
+                local i = row + gx
+                if d < clr[i] then clr[i] = d end
+            end
+        end
+        return (gx1 - gx0 + 1) * (gz1 - gz0 + 1)
+    end
+
+    local function buildGrid(center, hw)
+        local t0 = tick()
+        local map = workspace:FindFirstChild("Map")
+        local waterY = waterLevel(map)
+        local ox, oz = center.X - R, center.Z - R
+        local N2 = G * G
+        local INF = 1e6
+        local reach = hw + 110          -- distances beyond this only matter as "open water"
+        local clr = table.create(N2, INF)  -- studs to the nearest obstacle (exact for boxes)
+        local raw = table.create(N2, 0)    -- mesh cells hit by down-rays (distance added after the loop)
+        local work = 0
+        local function step(n) work += n; if work > 6000 then work = 0; task.wait() end end
+        local rocks, land, rayCells = 0, 0, 0
+        local sc = map and map:FindFirstChild("SeaScenery")
+        if sc then
+            for _, d in sc:GetDescendants() do
+                if d:IsA("BasePart") and d.Transparency < 0.9 then
+                    local px, pz = d.Position.X, d.Position.Z
+                    if math.abs(px - center.X) < R + 300 and math.abs(pz - center.Z) < R + 300 then
+                        local cf, sz = d.CFrame, d.Size
+                        local vy = math.abs(cf.RightVector.Y) * sz.X / 2 + math.abs(cf.UpVector.Y) * sz.Y / 2 + math.abs(cf.LookVector.Y) * sz.Z / 2
+                        if d.Position.Y + vy > waterY - 2 and d.Position.Y - vy < waterY + 60 then
+                            rocks += 1
+                            step(stampBox(clr, ox, oz, px, pz, footprint(cf, sz), reach))
+                        end
+                    end
+                end
+                step(1)
+            end
+        end
+        if map then
+            local op = OverlapParams.new()
+            op.FilterType = Enum.RaycastFilterType.Include
+            op.FilterDescendantsInstances = {map}
+            local found = {}
+            pcall(function() found = workspace:GetPartBoundsInBox(CFrame.new(center.X, waterY + 3, center.Z), Vector3.new(2 * R, 5, 2 * R), op) end)
+            local rp = RaycastParams.new()
+            rp.FilterType = Enum.RaycastFilterType.Include
+            for _, p in found do
+                if not (sc and p:IsDescendantOf(sc)) and p.CanCollide and p.Transparency < 0.9 and not skipName(p) then
+                    land += 1
+                    local cf, sz = p.CFrame, p.Size
+                    local fp = footprint(cf, sz)
+                    local px, pz = p.Position.X, p.Position.Z
+                    local vert = math.max(math.abs(cf.RightVector.Y), math.abs(cf.UpVector.Y), math.abs(cf.LookVector.Y))
+                    local isBox = p:IsA("Part") and p.Shape == Enum.PartType.Block and vert > 0.95
+                    local gx0, gx1, gz0, gz1 = fpBounds(ox, oz, px, pz, fp, 0)
+                    local cells = math.max(0, gx1 - gx0 + 1) * math.max(0, gz1 - gz0 + 1)
+                    if isBox or cells > 8000 then
+                        step(stampBox(clr, ox, oz, px, pz, fp, reach))
+                    elseif cells > 0 then
+                        -- exact shape: one down-ray per cell against this part only
+                        rp.FilterDescendantsInstances = {p}
+                        for gz = gz0, gz1 do
+                            local cz = oz + (gz + 0.5) * C
+                            for gx = gx0, gx1 do
+                                local i = gz * G + gx + 1
+                                if raw[i] == 0 then
+                                    local cx = ox + (gx + 0.5) * C
+                                    if workspace:Raycast(Vector3.new(cx, waterY + 400, cz), Vector3.new(0, -402, 0), rp) then
+                                        raw[i] = 1; rayCells += 1
+                                    end
+                                end
+                            end
+                            step((gx1 - gx0 + 1) * 3)
+                        end
+                    end
+                end
+                step(2)
+            end
+        end
+        -- mesh cells: chamfer 3-4 distance transform (units of C/3), minus half a cell (the surface can be anywhere
+        -- inside the hit cell), merged into the exact box distances
+        local dist = table.create(N2, INF)
+        for i = 1, N2 do if raw[i] == 1 then dist[i] = 0 end end
+        if rayCells > 0 then
+            for gz = 0, G - 1 do
+                local row = gz * G + 1
+                for gx = 0, G - 1 do
+                    local i = row + gx
+                    local d = dist[i]
+                    if d > 0 then
+                        if gx > 0 then d = math.min(d, dist[i - 1] + 3) end
+                        if gz > 0 then
+                            local u = i - G
+                            d = math.min(d, dist[u] + 3)
+                            if gx > 0 then d = math.min(d, dist[u - 1] + 4) end
+                            if gx < G - 1 then d = math.min(d, dist[u + 1] + 4) end
+                        end
+                        dist[i] = d
+                    end
+                end
+                step(G)
+            end
+            for gz = G - 1, 0, -1 do
+                local row = gz * G + 1
+                for gx = G - 1, 0, -1 do
+                    local i = row + gx
+                    local d = dist[i]
+                    if d > 0 then
+                        if gx < G - 1 then d = math.min(d, dist[i + 1] + 3) end
+                        if gz < G - 1 then
+                            local dn = i + G
+                            d = math.min(d, dist[dn] + 3)
+                            if gx > 0 then d = math.min(d, dist[dn - 1] + 4) end
+                            if gx < G - 1 then d = math.min(d, dist[dn + 1] + 4) end
+                        end
+                        dist[i] = d
+                    end
+                end
+                step(G)
+            end
+            for i = 1, N2 do
+                if dist[i] < INF then
+                    local d = math.max(0, dist[i] * C / 3 - C * 0.5)
+                    if d < clr[i] then clr[i] = d end
+                end
+            end
+        end  -- rayCells > 0
+        -- cost: 0 = blocked (hull would touch), 1 = open water, up to 3.5 close to obstacles
+        local cost = table.create(N2, 1)
+        local blocked = 0
+        for i = 1, N2 do
+            local c = clr[i]
+            if c <= hw + 4 then  -- half the hull width (already +4 slack) + 4 studs hard margin
+                cost[i] = 0; blocked += 1
+            else
+                local k = (hw + 100 - c) / 100
+                if k > 0 then cost[i] = 1 + 2.5 * k end
+            end
+            if i % 8000 == 0 then task.wait() end
+        end
+        return {ox = ox, oz = oz, cost = cost, center = center, hw = hw, at = tick(), waterY = waterY,
+            rocks = rocks, land = land, rayCells = rayCells, blockedPct = blocked / N2 * 100, secs = tick() - t0}
+    end
+
+    local function lineFree(grid, a, b)
+        local d = Vector3.new(b.X - a.X, 0, b.Z - a.Z)
+        local n = math.max(1, math.ceil(d.Magnitude / (C * 0.5)))
+        local cost = grid.cost
+        for s = 1, n do
+            local px, pz = a.X + d.X * (s / n), a.Z + d.Z * (s / n)
+            local gx, gz = math.floor((px - grid.ox) / C), math.floor((pz - grid.oz) / C)
+            if gx >= 0 and gz >= 0 and gx < G and gz < G and cost[gz * G + gx + 1] == 0 then return false end
+        end
+        return true
+    end
+    PL.lineFree = lineFree
+    -- highest cell cost on a straight line (math.huge if it crosses a blocked cell)
+    local function lineMaxCost(grid, a, b)
+        local d = Vector3.new(b.X - a.X, 0, b.Z - a.Z)
+        local n = math.max(1, math.ceil(d.Magnitude / (C * 0.5)))
+        local cost, m = grid.cost, 0
+        for s = 0, n do
+            local px, pz = a.X + d.X * (s / n), a.Z + d.Z * (s / n)
+            local gx, gz = math.floor((px - grid.ox) / C), math.floor((pz - grid.oz) / C)
+            if gx >= 0 and gz >= 0 and gx < G and gz < G then
+                local c = cost[gz * G + gx + 1]
+                if c == 0 then return math.huge end
+                if c > m then m = c end
+            end
+        end
+        return m
+    end
+
+    local DX = {1, -1, 0, 0, 1, 1, -1, -1}
+    local DZ = {0, 0, 1, -1, 1, -1, 1, -1}
+    local DL = {1, 1, 1, 1, SQ2, SQ2, SQ2, SQ2}
+    local gS, par, stamp, closed = {}, {}, {}, {}
+    local planId = 0
+    local function plan(grid, sx, sz, hx, hz, T)
+        planId += 1
+        local id = planId
+        local cost, ox, oz = grid.cost, grid.ox, grid.oz
+        local sgx, sgz = math.floor((sx - ox) / C), math.floor((sz - oz) / C)
+        if sgx < 1 or sgz < 1 or sgx > G - 2 or sgz > G - 2 then return nil, "outside", 0 end
+        local tx, tz = T.X, T.Z
+        local tgx, tgz = math.floor((tx - ox) / C), math.floor((tz - oz) / C)
+        local goalIn = tgx >= 0 and tgz >= 0 and tgx < G and tgz < G
+        local goalI = goalIn and (tgz * G + tgx + 1) or -1
+        local W = 1.4
+        local heapI, heapF, hn = {}, {}, 0
+        local function push(i, f)
+            hn += 1
+            local k = hn
+            while k > 1 do
+                local p = k // 2
+                if heapF[p] <= f then break end
+                heapI[k], heapF[k] = heapI[p], heapF[p]
+                k = p
+            end
+            heapI[k], heapF[k] = i, f
+        end
+        local function pop()
+            local top = heapI[1]
+            local li, lf = heapI[hn], heapF[hn]
+            hn -= 1
+            if hn == 0 then return top end
+            local k = 1
+            while true do
+                local c = k * 2
+                if c > hn then break end
+                if c < hn and heapF[c + 1] < heapF[c] then c += 1 end
+                if heapF[c] >= lf then break end
+                heapI[k], heapF[k] = heapI[c], heapF[c]
+                k = c
+            end
+            heapI[k], heapF[k] = li, lf
+            return top
+        end
+        local function hOf(gx, gz)
+            local dx, dz = (ox + (gx + 0.5) * C - tx) / C, (oz + (gz + 0.5) * C - tz) / C
+            return math.sqrt(dx * dx + dz * dz)
+        end
+        local si = sgz * G + sgx + 1
+        stamp[si], gS[si], par[si] = id, 0, 0
+        push(si, W * hOf(sgx, sgz))
+        local bestI, bestH = si, hOf(sgx, sgz)
+        local exp, found, status = 0, nil, "partial"
+        while hn > 0 do
+            local i = pop()
+            if closed[i] ~= id then
+                closed[i] = id
+                exp += 1
+                local gx, gz = (i - 1) % G, (i - 1) // G
+                local h = hOf(gx, gz)
+                if h < bestH then bestH, bestI = h, i end
+                if i == goalI or h < 2 then found, status = i, "goal"; break end
+                if not goalIn and (gx <= 1 or gz <= 1 or gx >= G - 2 or gz >= G - 2) then found, status = i, "edge"; break end
+                if exp > 40000 then break end
+                if exp % 4000 == 0 then task.wait() end
+                local g0 = gS[i]
+                for k = 1, 8 do
+                    local nx, nz = gx + DX[k], gz + DZ[k]
+                    if nx >= 0 and nz >= 0 and nx < G and nz < G then
+                        local j = nz * G + nx + 1
+                        if closed[j] ~= id then
+                            local cj = cost[j]
+                            local nearStart = math.abs(nx - sgx) <= 3 and math.abs(nz - sgz) <= 3
+                            if cj == 0 and nearStart then cj = 4 end  -- boat already inside a rock margin: let it out
+                            if cj > 0 and k > 4 and not nearStart then
+                                -- no diagonal corner cutting past a blocked cell
+                                if cost[gz * G + nx + 1] == 0 or cost[nz * G + gx + 1] == 0 then cj = 0 end
+                            end
+                            if cj > 0 then
+                                local ng = g0 + DL[k] * cj
+                                if i == si then
+                                    -- first step: turning around costs (a boat cannot reverse its heading on the spot)
+                                    local dot = (DX[k] * hx + DZ[k] * hz) / DL[k]
+                                    ng += (1 - dot) * 6
+                                end
+                                if stamp[j] ~= id or ng < gS[j] then
+                                    stamp[j], gS[j], par[j] = id, ng, i
+                                    push(j, ng + W * hOf(nx, nz))
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        local endI = found or bestI
+        local rev = {}
+        local i, guard = endI, 0
+        while i and i ~= 0 and guard < 30000 do
+            local gx, gz = (i - 1) % G, (i - 1) // G
+            rev[#rev + 1] = Vector3.new(ox + (gx + 0.5) * C, 0, oz + (gz + 0.5) * C)
+            i = par[i]
+            guard += 1
+        end
+        local pts = {}
+        for k = #rev, 1, -1 do pts[#pts + 1] = rev[k] end
+        if #pts < 2 then return nil, status, exp end
+        -- string pulling: keep only the corners the boat really has to turn at. A shortcut is only allowed if it
+        -- never gets closer to an obstacle than the A* route did on that stretch (keeps the middle of a passage)
+        local function cellCost(p)
+            local gx, gz = math.floor((p.X - ox) / C), math.floor((p.Z - oz) / C)
+            if gx < 0 or gz < 0 or gx >= G or gz >= G then return 1 end
+            local c = cost[gz * G + gx + 1]
+            return c == 0 and 4 or c
+        end
+        local sm = {pts[1]}
+        local anchor, k = 1, 2
+        local runMax = math.max(cellCost(pts[1]), cellCost(pts[2]))
+        while k <= #pts do
+            local ok = false
+            if k < #pts then
+                local nm = math.max(runMax, cellCost(pts[k + 1]))
+                if lineMaxCost(grid, pts[anchor], pts[k + 1]) <= nm + 0.05 then ok, runMax = true, nm end
+            end
+            if ok then
+                k += 1
+            else
+                sm[#sm + 1] = pts[k]; anchor = k
+                runMax = math.max(cellCost(pts[k]), k < #pts and cellCost(pts[k + 1]) or 1)
+                k += 1
+            end
+            if k % 200 == 0 then task.wait() end
+        end
+        return sm, status, exp
+    end
+
+    -- called from the input hook every frame: direction to a point on the route ahead of the bow
+    PL.steerDir = function(cur, spd, T)
+        local P = PL.path
+        if not P or tick() - P.at > 1.5 or (Vector3.new(P.T.X - T.X, 0, P.T.Z - T.Z)).Magnitude > 60 then return nil end
+        local pts = P.pts
+        if #pts < 2 then return nil end
+        local c = Vector3.new(cur.X, 0, cur.Z)
+        local bestSeg, bestD, bestT = 1, math.huge, 0
+        for s = 1, #pts - 1 do
+            local a, b = pts[s], pts[s + 1]
+            local ab = b - a
+            local L2 = ab:Dot(ab)
+            local t = L2 > 0 and math.clamp((c - a):Dot(ab) / L2, 0, 1) or 0
+            local d = (a + ab * t - c).Magnitude
+            if d < bestD then bestSeg, bestD, bestT = s, d, t end
+        end
+        local function pointAt(L)
+            local s = bestSeg
+            local p = pts[s] + (pts[s + 1] - pts[s]) * bestT
+            local left = L
+            while true do
+                local nxt = pts[s + 1]
+                local seg = (nxt - p).Magnitude
+                if seg >= left or s + 1 >= #pts then
+                    if seg < 1e-3 then return nxt end
+                    return p + (nxt - p).Unit * math.min(left, seg)
+                end
+                left -= seg
+                p = nxt
+                s += 1
+            end
+        end
+        local L = math.clamp(spd * 1.6, 150, 450)
+        local tp = pointAt(L)
+        local g = PL.grid
+        while g and L > 60 and not lineFree(g, c, tp) do L *= 0.6; tp = pointAt(L) end
+        local d = tp - c
+        if d.Magnitude < 1 then return nil end
+        return d.Unit, P
+    end
+
+    trackThread(task.spawn(function()
+        while not X.Killed do
+            task.wait(0.2)
+            local req = PL.req
+            if req and tick() - req.at < 1 then
+                local b = myBoat()
+                local eng = b and (b:FindFirstChild("Engine") or b.PrimaryPart)
+                if eng then
+                    local cur = eng.Position
+                    local hw = 20
+                    pcall(function() local e = b:GetExtentsSize(); hw = math.clamp(math.min(e.X, e.Z) / 2 + 4, 10, 40) end)
+                    local g = PL.grid
+                    local off = g and Vector3.new(cur.X - g.center.X, 0, cur.Z - g.center.Z).Magnitude or math.huge
+                    if not PL.building and (not g or off > 900 or tick() - g.at > 10 or math.abs(g.hw - hw) > 4) then
+                        PL.building = true
+                        local c0 = Vector3.new(cur.X, 0, cur.Z)
+                        task.spawn(function()
+                            local ok, ng = pcall(buildGrid, c0, hw)
+                            PL.building = false
+                            if ok and ng then
+                                PL.grid = ng
+                                dbg("sail", string.format("GRID built: rocks=%d land parts=%d exact-shape cells=%d blocked=%.1f%% hull half-width=%.0f (%.1fs)",
+                                    ng.rocks, ng.land, ng.rayCells, ng.blockedPct, ng.hw, ng.secs), true)
+                            else
+                                dbg("sail", "GRID build failed: " .. tostring(ng), true)
+                            end
+                        end)
+                    end
+                    g = PL.grid
+                    if g then
+                        local look = eng.CFrame.LookVector
+                        local fl = Vector3.new(look.X, 0, look.Z)
+                        fl = fl.Magnitude > 0.01 and fl.Unit or Vector3.new(0, 0, -1)
+                        local t0 = os.clock()
+                        local ok, pts, status, exp = pcall(plan, g, cur.X, cur.Z, fl.X, fl.Z, req.T)
+                        local ms = (os.clock() - t0) * 1000
+                        if ok and pts then
+                            PL.path = {pts = pts, T = req.T, at = tick(), status = status, exp = exp, ms = ms}
+                        elseif not ok then
+                            dbg("sail", "PLAN error: " .. tostring(pts), true)
+                        end
+                        if (PL.logAt or 0) + 2 < tick() then
+                            PL.logAt = tick()
+                            local len = 0
+                            if ok and pts then for k = 2, #pts do len += (pts[k] - pts[k - 1]).Magnitude end end
+                            dbg("sail", string.format("PLAN %s: %d corners, %.0f studs, %d cells searched, %.0f ms",
+                                tostring(ok and status or "error"), ok and pts and #pts or 0, len, ok and exp or 0, ms), true)
+                        end
+                    end
+                end
+            end
+        end
+    end))
+end
+
 local function hookInputModule()
     if BoatHack.inputHooked then return end
     local ok, InputMod = pcall(function()
@@ -2029,7 +2516,7 @@ local function hookInputModule()
                             elseif not P.lastPos then P.lastPos, P.lastT = cur, now end
                             spd = math.max(spd, P.measSpd or 0)
                         end
-                        local LEN = 1000  -- at ~150 studs/s the boat needs to see far (log: rocks found at 362 -> hit)
+                        local LEN = 3000  -- 3x the old radius; the route planner handles everything far away
                         if tick() - P.at > 0.2 then
                             P.at = tick()
                             local map = workspace:FindFirstChild("Map")
@@ -2054,7 +2541,7 @@ local function hookInputModule()
                                             local top = d.Position.Y + d.Size.Y / 2
                                             local flatD = (Vector3.new(d.Position.X, 0, d.Position.Z) - Vector3.new(cur.X, 0, cur.Z)).Magnitude
                                             local rad = math.max(d.Size.X, d.Size.Z) / 2
-                                            if top > waterY - 2 and flatD - rad < LEN + 50 then
+                                            if top > waterY - 2 and flatD - rad < 1200 then  -- far rocks are in the planner grid
                                                 -- oriented box (not a circle): long thin rocks no longer close the gaps next to them
                                                 P.rocks[#P.rocks + 1] = {cf = d.CFrame, hx = d.Size.X / 2, hz = d.Size.Z / 2, x = d.Position.X, z = d.Position.Z, r = rad}
                                             end
@@ -2070,7 +2557,7 @@ local function hookInputModule()
                                 for _, off in ipairs({-hw, 0, hw}) do
                                     for _, hgt in ipairs({1.5, 8}) do
                                         local o = Vector3.new(cur.X, waterY + hgt, cur.Z) + perp * off
-                                        local h = workspace:Raycast(o, dir * LEN, rp)
+                                        local h = workspace:Raycast(o, dir * (off == 0 and LEN or 1000), rp)
                                         if h and h.Instance and h.Normal.Y < 0.8 and h.Position.Y > waterY + 0.5 then
                                             local inst = h.Instance
                                             local nm = inst.Name:lower()
@@ -2085,7 +2572,7 @@ local function hookInputModule()
                                 end
                                 -- LAND PROBE: beaches/flat islands give no wall hit (normal points up), so also cast DOWN
                                 -- along the heading every 50 studs; ground at/above the waterline = land at that distance
-                                for dstep = 25, math.min(best, 700), 70 do
+                                for dstep = 25, math.min(best, 900), 75 do
                                     local o = Vector3.new(cur.X, waterY + 150, cur.Z) + dir * dstep
                                     local h = workspace:Raycast(o, Vector3.new(0, -200, 0), rp)
                                     if h and h.Instance and h.Position.Y > waterY - 3 then
@@ -2140,48 +2627,18 @@ local function hookInputModule()
                         end
                         local flat = Vector3.new(look.X, 0, look.Z); flat = flat.Magnitude > 0.01 and flat.Unit or Vector3.new(0, 0, -1)
                         local want = toTgtUnit
-                        -- DETOUR WAYPOINTS (islands): when the straight line to the target is blocked, pick ONE side and
-                        -- set an intermediate waypoint at the first open heading on that side; follow it, then re-check.
-                        -- The side stays committed for 20 s so the boat goes round the island instead of probing it.
-                        do
-                            local tgtDist = Vector3.new(toTgt.X, 0, toTgt.Z).Magnitude
-                            local ti = idxOf(toTgtUnit)
-                            local direct = P.clear[ti] or LEN
-                            local clearNeeded = math.min(tgtDist, 600)
-                            if P.wp then
-                                local toWp = Vector3.new(P.wp.X - cur.X, 0, P.wp.Z - cur.Z)
-                                if toWp.Magnitude < 90 or tick() > (P.wpUntil or 0) or direct >= clearNeeded then P.wp = nil end
-                            end
-                            if not P.wp and direct < clearNeeded then
-                                local sides = {1, -1}
-                                if P.detourSide and tick() - (P.detourAt or 0) < 20 then sides = {P.detourSide, -P.detourSide} end
-                                local pickI, pickS, pickK
-                                for _, sg in sides do
-                                    for k = 1, N / 2 do
-                                        local i = (ti - 1 + sg * k) % N + 1
-                                        if (P.clear[i] or LEN) >= 350 then
-                                            if not pickK or k < pickK - (sg == sides[1] and 3 or 0) then pickI, pickS, pickK = i, sg, k end
-                                            break
-                                        end
-                                    end
-                                    if pickI and sg == sides[1] and P.detourSide then break end  -- committed side found one
-                                end
-                                if pickI then
-                                    local d = dirOf(pickI)
-                                    P.wp = Vector3.new(cur.X, 0, cur.Z) + d * math.clamp((P.clear[pickI] or LEN) - 80, 150, 500)
-                                    P.wpUntil = tick() + 12
-                                    P.detourSide, P.detourAt = pickS, tick()
-                                    dbg("sail", string.format("DETOUR %s around obstacle: direct clear %.0f < %.0f -> waypoint %.0f° off, %.0f studs",
-                                        pickS > 0 and "right" or "left", direct, clearNeeded, pickK * 360 / N, (P.wp - Vector3.new(cur.X, 0, cur.Z)).Magnitude), true)
-                                end
-                            end
-                            if P.wp then
-                                local w = Vector3.new(P.wp.X - cur.X, 0, P.wp.Z - cur.Z)
-                                if w.Magnitude > 1 then want = w.Unit end
-                            end
+                        -- ROUTE (v6.7): direction from the A* route planner (6000-stud grid, replanned every 0.2 s in its
+                        -- own thread). Straight at the target only until the first grid exists (~1 s after starting).
+                        local PLr = X.planner
+                        local planned, pinfo = false, nil
+                        if PLr then
+                            PLr.req = {T = effTargetVec, at = tick()}
+                            local d, pi = PLr.steerDir(cur, spd, effTargetVec)
+                            if d then want, planned, pinfo = d, true, pi end
                         end
-                        -- clearance needed ahead of the BOW at this speed (~4 s of travel, turning circle included)
-                        local need = math.clamp(spd * 4, 160, 700)
+                        -- SAFETY LAYER (radial rays, 3000 studs): overrides the route ONLY when something the grid missed
+                        -- is within ~1.5 s of travel on the route heading. Far-away rocks never turn the boat early.
+                        local E = planned and math.clamp(spd * 1.5, 80, 300) or math.clamp(spd * 4, 160, 700)
                         local function sweepMin(i)
                             -- smallest clearance on every heading the bow passes while turning to heading i
                             local cur0 = idxOf(flat)
@@ -2195,29 +2652,28 @@ local function hookInputModule()
                             end
                             return m
                         end
-                        local prev = P.prevDir or flat
-                        local bestI, bestScore, openCount = nil, nil, 0
-                        for i = 1, N do
-                            local c = safeClear(i)
-                            if c >= need then
-                                openCount += 1
-                                local d = dirOf(i)
-                                local score = angBetween(d, want) * 1.0 + angBetween(d, flat) * 0.35 + angBetween(d, prev) * 0.25 - (c / LEN) * 0.25
-                                -- turning arc check: the bow must not sweep through a rock on the way to this heading
-                                local sw = sweepMin(i)
-                                if sw < math.min(need * 0.35, 120) then score = score + 3 end
-                                if not bestScore or score < bestScore then bestI, bestScore = i, score end
-                            end
-                        end
                         local front = safeClear(idxOf(flat))
-                        local thr = 127
-                        if not bestI then
-                            -- dead end: take the MOST open heading and back off if the bow is boxed in
-                            local bc
-                            for i = 1, N do local c = safeClear(i); if not bc or c > bc then bc, bestI = c, i end end
-                            thr = front < 40 and -127 or 80
+                        local chosen, emerg, openCount = want, false, 0
+                        for i = 1, N do if safeClear(i) >= E then openCount += 1 end end
+                        if safeClear(idxOf(want)) < E then
+                            emerg = true
+                            local prev = P.prevDir or flat
+                            local bestI, bestScore
+                            for i = 1, N do
+                                local c = safeClear(i)
+                                if c >= E then
+                                    local d = dirOf(i)
+                                    local score = angBetween(d, want) + angBetween(d, flat) * 0.35 + angBetween(d, prev) * 0.25 - (c / LEN) * 0.25
+                                    if sweepMin(i) < math.min(E * 0.4, 100) then score = score + 3 end
+                                    if not bestScore or score < bestScore then bestI, bestScore = i, score end
+                                end
+                            end
+                            if not bestI then
+                                local bc
+                                for i = 1, N do local c = safeClear(i); if not bc or c > bc then bc, bestI = c, i end end
+                            end
+                            chosen = dirOf(bestI)
                         end
-                        local chosen = dirOf(bestI)
                         P.prevDir = chosen
                         local cross = flat.X * chosen.Z - flat.Z * chosen.X
                         local ang = math.atan2(cross, flat:Dot(chosen))
@@ -2229,34 +2685,20 @@ local function hookInputModule()
                                 P.turnSide, P.turnAt = (ang >= 0 and 1 or -1), tick()
                             end
                         end
-                        -- the boat only turns while it has way on: low throttle (45) made it stand still with full
-                        -- rudder in open water (log: open 24/24, front 700, thr 45, look unchanged for 15 s)
-                        -- BACK-OFF HYSTERESIS: once the bow is at a rock, keep reversing until there is real room (or 3 s);
-                        -- the log showed reverse 2 s / forward 2 s into the same rock over and over
+                        -- FULL THROTTLE at all times (no speed governor any more). Only a bow that is actually touching
+                        -- something backs straight off, with hysteresis so it doesn't bump the same rock again.
+                        local thr = 127
                         if front < 25 and not P.revUntil then P.revUntil = tick() + 3 end
                         if P.revUntil then
-                            if tick() < P.revUntil and front < math.max(need * 0.6, 90) then
-                                thr = -127
-                            else
-                                P.revUntil = nil
-                            end
-                        end
-                        if thr > 0 then
-                            -- SPEED GOVERNOR: target speed = what the open water allows (~4 s to the nearest thing ahead,
-                            -- and slower when few headings are open, i.e. inside a rock field)
-                            local room = math.min(front, safeClear(bestI))
-                            local want = math.clamp((room - 30) / 4, 25, 200)
-                            if openCount < N / 3 then want = math.min(want, 50) end  -- rock field / narrow passage: crawl through
-                            if front < 25 then thr = -127                     -- bow at a rock: back straight off
-                            elseif spd > want * 1.25 then thr = 0             -- coast to bleed speed
-                            elseif spd > want then thr = 60
-                            else thr = 127 end
+                            if tick() < P.revUntil and front < 90 then thr = -127 else P.revUntil = nil end
                         end
                         if (X._pathLog or 0) + 2 < tick() then
                             X._pathLog = tick()
-                            dbg("sail", string.format("PATH open %d/%d front=%.0f need=%.0f spd=%.0f rocks=%d -> turn %.0f° thr=%d", openCount, N, front, need, spd, #(P.rocks or {}), math.deg(ang), thr), true)
+                            dbg("sail", string.format("PATH route=%s front=%.0f safety=%.0f spd=%.0f open=%d/%d%s -> turn %.0f° thr=%d",
+                                planned and string.format("%s(%d corners, %.1fs old)", pinfo.status, #pinfo.pts, tick() - pinfo.at) or "none(straight)",
+                                front, E, spd, openCount, N, emerg and " SAFETY-OVERRIDE" or "", math.deg(ang), thr), true)
                         end
-                        BoatHack._ahead, BoatHack._block = front, need
+                        BoatHack._ahead, BoatHack._block = front, E
                         return ang, thr
                     end
                     local obstAng, pathThr = 0, nil
@@ -2786,6 +3228,86 @@ X.crewPunch = function(target)
     X.probe("seafight", "crew %s done hp=%s (%.1fs)", target.Name, tostring(hum.Health), tick() - t0)
 end
 
+-- SHIP PUNCH (own feature, not shared with crew/fish): sink the enemy ship itself after its crew is dead.
+-- VERIFIED (ShipClient.lua / ShipHud.lua): every ship is a model in workspace.Boats with a ValueBase "Humanoid"
+-- (= hull HP) and attribute MaxHealth. UNVERIFIED: that enemy ships have no player Owner, and which damage path
+-- the server accepts on a hull -> we send the target-only hit on hull parts AND the allowed skill keys, and log hp.
+X.enemyShipHP = function(ship)
+    local hv = ship:FindFirstChild("Humanoid")
+    if hv and hv:IsA("ValueBase") and type(hv.Value) == "number" then return hv.Value, ship:GetAttribute("MaxHealth") end
+    return nil
+end
+X.isEnemyShip = function(ship)
+    if not ship:IsA("Model") then return false end
+    local hp = X.enemyShipHP(ship)
+    if not hp or hp <= 0 then return false end
+    local ow = ship:FindFirstChild("Owner")
+    if ow then
+        local v = tostring(ow.Value)
+        if v == LP.Name or Players:FindFirstChild(v) then return false end  -- mine or another player's boat
+    end
+    return true
+end
+X.shipRoot = function(ship)
+    return ship.PrimaryPart or ship:FindFirstChild("Engine") or ship:FindFirstChildWhichIsA("BasePart", true)
+end
+X.shipPunch = function(ship)
+    local root = X.shipRoot(ship)
+    if not root then return end
+    local hp0, maxHp = X.enemyShipHP(ship)
+    X._shipLogged = X._shipLogged or {}
+    if not X._shipLogged[ship] then
+        X._shipLogged[ship] = true
+        local ow = ship:FindFirstChild("Owner")
+        X.probe("seafight", "ENEMY SHIP %s owner=%s hp=%s/%s root=%s", ship.Name, ow and tostring(ow.Value) or "none", tostring(hp0), tostring(maxHp), root.Name)
+    end
+    local function hoverPos()
+        local p = root.Position + Vector3.new(0, S.ShipHoverHeight or 35, 0)
+        return Vector3.new(p.X, math.clamp(p.Y, X.seaY() + 10, X.seaY() + 150), p.Z)
+    end
+    local _, r, h = getChar(); if not r or not h then return end
+    if (r.Position - root.Position).Magnitude > 120 then X._seaHover = nil; tween(hoverPos(), S.TweenSpeed or 170); task.wait(0.1); return end
+    stopTween()
+    -- hull parts closest to the deck centre (ship models nest their parts)
+    local parts = {}
+    for _, d in ship:GetDescendants() do
+        if d:IsA("BasePart") and d.Transparency < 0.9 then parts[#parts + 1] = d end
+    end
+    table.sort(parts, function(a, b) return (a.Position - root.Position).Magnitude < (b.Position - root.Position).Magnitude end)
+    local targets = {}
+    for i = 1, math.min(8, #parts) do targets[i] = {ship, parts[i]} end
+    X._shipAtk = X._shipAtk or getgenv().xSern_newAttacker("sea_ship", {allowKey = X.seaKeyAllowed, noM1 = true,
+        weapon = function() return F.SeaWeapon or "All" end, m1 = function() return F.SeaM1Weapon or "Melee" end,
+        skills = function() return F.SeaUseSkills ~= false end, gap = function() return S.SkillGap or 0.6 end})
+    local hitWeapon = (F.SeaWeapon == nil or F.SeaWeapon == "All") and (F.SeaM1Weapon or "Melee") or F.SeaWeapon
+    h.PlatformStand = true
+    local lock = RunService.Heartbeat:Connect(function(dt)
+        local _, r2 = getChar()
+        if r2 and root.Parent and not X._retreating then
+            local hp = hoverPos()
+            X._seaHover = hp; X._seaHoverAt = tick(); X._seaFightAt = tick()
+            if X.stepToward(r2, hp, X.seaMoveSpeed(), dt, root.Position) then X._returning = false end
+        end
+    end)
+    local t0, lastHp, lastDrop = tick(), hp0, tick()
+    while ship.Parent and (X.enemyShipHP(ship) or 0) > 0 and tick() - t0 < 45 and F.AutoSeaEvent and not X.Killed and not X._retreating do
+        equipByTooltip(hitWeapon)
+        if #targets > 0 and (X._shipHitAt or 0) + 0.1 < tick() then
+            X._shipHitAt = tick()
+            pcall(registerHit, targets, root)
+        end
+        pcall(X._shipAtk.hit, root.Position)
+        local hpNow = X.enemyShipHP(ship)
+        if hpNow and lastHp and hpNow < lastHp then lastHp, lastDrop = hpNow, tick() end
+        if tick() - lastDrop > 12 then X.probe("seafight", "ship %s: no hull damage for 12 s (hp %s) - leaving it", ship.Name, tostring(hpNow)); break end
+        -- crew respawned / still alive on deck: let the crew check take over
+        task.wait(S.ShipPunchDelay or 0.05)
+    end
+    lock:Disconnect()
+    if h.Parent then h.PlatformStand = false end
+    X.probe("seafight", "ship %s done hp %s -> %s (%.1fs)", ship.Name, tostring(hp0), tostring(X.enemyShipHP(ship)), tick() - t0)
+end
+
 --==[ SEA LOW-HP RETREAT ]==--
 -- Real "god mode" isn't possible from the client (the server owns HP). This is what actually keeps you alive:
 -- below S.SeaRetreatHP % HP every sea fight stops and you're held high above the water until S.SeaResumeHP %.
@@ -2914,6 +3436,21 @@ local function autoSeaEvent()
         -- Ghost ship crew (seen in game: "Fish Crew Member [Lv. 2000]"); the hull itself is not a target
         {F.SeaEvt_Ghost, kind = "crew", function() return nearestEnemy(function(_, l)
             return (l:find("crew") or l:find("ghost") or l:find("haunt") or l:find("raider") or l:find("deckhand")) ~= nil end) end},
+        -- the ENEMY SHIPS themselves, after their crew (checked after the crew entries on purpose)
+        {F.SeaEvt_PirateShip or F.SeaEvt_Ghost, kind = "ship", function()
+            local bf = workspace:FindFirstChild("Boats")
+            local best, bd
+            for _, v in bf and bf:GetChildren() or {} do
+                if X.isEnemyShip(v) then
+                    local rt = X.shipRoot(v)
+                    if rt and inRange(rt) then
+                        local d = dist(rt)
+                        if not bd or d < bd then best, bd = v, d end
+                    end
+                end
+            end
+            return best
+        end},
     }
     for _, c in checks do
         if c[1] then
@@ -2938,6 +3475,9 @@ local function autoSeaEvent()
                     tpToSeaBeast(target)
                     task.wait(0.5)
                     seaBeastM1(target)
+                elseif c.kind == "ship" then
+                    -- SHIP PUNCH (own feature): crew is dead -> sink the hull
+                    X.shipPunch(target)
                 elseif c.kind == "crew" and target:FindFirstChild("HumanoidRootPart") then
                     -- CREW PUNCH (own feature): ship crew stand on a deck above the water -> fight them close
                     X.crewPunch(target)
@@ -5403,10 +5943,76 @@ for _, tab in pairs(Tabs) do
     end
 end
 ----[ MAIN ]----
+-- AUTO OBSERVATION / V3 / V4 (VERIFIED from the dump):
+--  * StarterCharacterScripts/Observation.lua: E toggles Global.OM (ObservationManager) and fires
+--    Remotes.CommE("Ken", active); needs the "Ken" tag on the character, blocked while a "KenDisabled" child
+--    exists; Remotes.DisableKen fires when it breaks (game blocks re-enable for 5 s). Events.IsObservationActive = state.
+--  * StarterCharacterScripts/RaceAbility.lua: T fires Remotes.CommE("ActivateAbility") when one of the race
+--    ability tools is in the backpack/character.
+--  * Controllers/UI/RaceV4Button.lua: Y fires Events.ActivateRaceV4 (BindableEvent) when the "Awakening" tool
+--    exists, Character.RaceEnergy.Value >= 1 and Character.RaceTransformed.Value is false.
+do
+    local RaceAbilityTools = {"Last Resort", "Agility", "Water Body", "Heavenly Blood", "Heightened Senses", "Energy Core", "Primordial Reign"}
+    local kenBlockedUntil, kenTryAt, v3At, v4At = 0, 0, 0, 0
+    pcall(function()
+        trackConn(RS.Remotes:WaitForChild("DisableKen", 5).OnClientEvent:Connect(function() kenBlockedUntil = tick() + 6 end))
+    end)
+    local function hasTool(c, name) return LP.Backpack:FindFirstChild(name) or (c and c:FindFirstChild(name)) end
+    local function inFight() return tick() - math.max(X._combatAt or 0, X._seaFightAt or 0, X._hitAt or 0) < 4 end
+    trackThread(task.spawn(function()
+        while not X.Killed do
+            task.wait(0.5)
+            local c = LP.Character
+            local h = c and c:FindFirstChildOfClass("Humanoid")
+            if F.MasterToggle ~= false and c and h and h.Health > 0 then
+                -- OBSERVATION
+                if F.AutoObservation and c:HasTag("Ken") and not c:FindFirstChild("KenDisabled") and tick() > kenBlockedUntil and tick() > kenTryAt then
+                    local okA, active = pcall(function() return RS.Events.IsObservationActive:Invoke() end)
+                    if okA and not active then
+                        kenTryAt = tick() + 2
+                        pcall(function()
+                            local om = require(RS.Global).OM
+                            if om and not om.active then om.radius = 0; om:setActive(true) end
+                        end)
+                        pcall(function() CommE:FireServer("Ken", true) end)
+                        pcall(function()
+                            local HUD = require(RS.Controllers.UI.HUD)
+                            local btn = HUD.IsInitialized and HUD:GetContextButton("BoundActionKen")
+                            if btn then btn.setSelected(true) end
+                        end)
+                        dbg("main", "AUTO OBSERVATION: turned observation haki on", true)
+                    end
+                end
+                -- V3 RACE ABILITY (only while fighting)
+                if F.AutoRaceV3 and inFight() and tick() > v3At then
+                    local tool
+                    for _, n in RaceAbilityTools do if hasTool(c, n) then tool = n break end end
+                    if tool then
+                        v3At = tick() + 6  -- real cooldown unknown: the server ignores early presses
+                        pcall(function() CommE:FireServer("ActivateAbility") end)
+                        dbg("main", "AUTO V3: ActivateAbility (" .. tool .. ")", true)
+                    end
+                end
+                -- V4 TRANSFORM (full race bar)
+                if F.AutoRaceV4 and tick() > v4At and hasTool(c, "Awakening") then
+                    local en, tr = c:FindFirstChild("RaceEnergy"), c:FindFirstChild("RaceTransformed")
+                    if en and en.Value >= 1 and not (tr and tr.Value) then
+                        v4At = tick() + 3
+                        pcall(function() RS.Events.ActivateRaceV4:Fire() end)
+                        dbg("main", string.format("AUTO V4: bar full (%.2f) -> ActivateRaceV4", en.Value), true)
+                    end
+                end
+            end
+        end
+    end))
+end
 Tabs.Main:AddParagraph({Title="xSerndev v6.1", Content="lv" .. LP.Data.Level.Value .. " | " .. LP.Data.Race.Value .. " | " .. World.Current()})
 Tabs.Main:AddToggle("MasterToggle",{Title="Master Toggle", Default=true}):OnChanged(function(v) F.MasterToggle=v; dbg("main","master="..tostring(v), true) end); F.MasterToggle=true
 Tabs.Main:AddToggle("AntiAFK",{Title="Anti-AFK (silent)", Default=false}):OnChanged(function(v) F.AntiAFK=v; if v then U.enableAntiAFK() else U.disableAntiAFK() end end)
 Tabs.Main:AddToggle("AutoDodge",{Title="Auto Dodge", Default=false}):OnChanged(function(v) F.AutoDodge=v end)
+Tabs.Main:AddToggle("AutoObservation",{Title="Auto Observation haki (E, re-enables after it breaks)", Default=false}):OnChanged(function(v) F.AutoObservation=v end)
+Tabs.Main:AddToggle("AutoRaceV3",{Title="Auto V3 race ability (T) in fights: sea events, farm, bosses", Default=false}):OnChanged(function(v) F.AutoRaceV3=v end)
+Tabs.Main:AddToggle("AutoRaceV4",{Title="Auto V4 transform (Y) when the race bar is full", Default=false}):OnChanged(function(v) F.AutoRaceV4=v end)
 Tabs.Main:AddToggle("AutoStats",{Title="Auto Stats (1x per second)", Default=false}):OnChanged(function(v) F.AutoStats=v end)
 Tabs.Main:AddToggle("AutoBuyHaki",{Title="Auto Buy Haki (every 30s, unverified tags)", Default=false}):OnChanged(function(v) F.AutoBuyHaki=v end)
 Tabs.Main:AddDropdown("StatPriority",{Title="Stat Priority", Values={"Melee","Sword","Gun","Fruit","Balanced"}, Default="Melee", Multi=false}):OnChanged(function(v) F.StatPriority=v end); F.StatPriority="Melee"
@@ -5751,11 +6357,14 @@ Tabs.Sea:AddDropdown("SeaSkillKeys",{Title="Sea skill keys (untick transform mov
     for _, k in {"Z", "X", "C", "V", "F"} do F["SeaKey_" .. k] = set and set[k] == true end
 end)
 Tabs.Sea:AddSlider("CrewHoverHeight",{Title="Ship crew: hover height above crew", Default=30, Min=3, Max=40, Rounding=0}):OnChanged(function(v) S.CrewHoverHeight=v end); S.CrewHoverHeight=30
+Tabs.Sea:AddSlider("ShipHoverHeight",{Title="Enemy ship: hover height above the hull", Default=35, Min=10, Max=120, Rounding=0}):OnChanged(function(v) S.ShipHoverHeight=v end); S.ShipHoverHeight=35
+Tabs.Sea:AddSlider("ShipPunchDelay",{Title="Enemy ship hit delay (ms)", Default=50, Min=10, Max=300, Rounding=0}):OnChanged(function(v) S.ShipPunchDelay=v/1000 end); S.ShipPunchDelay=0.05
 Tabs.Sea:AddSlider("CrewPunchDelay",{Title="Ship crew punch delay (ms)", Default=25, Min=10, Max=300, Rounding=0}):OnChanged(function(v) S.CrewPunchDelay=v/1000 end); S.CrewPunchDelay=0.025
 Tabs.Sea:AddToggle("SeaRetreat",{Title="Low-HP retreat during sea fights (keeps you alive)", Default=true}):OnChanged(function(v) F.SeaRetreat=v end); F.SeaRetreat=true
 Tabs.Sea:AddSlider("SeaRetreatHP",{Title="Retreat at HP %", Default=35, Min=10, Max=80, Rounding=0}):OnChanged(function(v) S.SeaRetreatHP=v end); S.SeaRetreatHP=35
 Tabs.Sea:AddSlider("SeaResumeHP",{Title="Resume at HP %", Default=70, Min=40, Max=100, Rounding=0}):OnChanged(function(v) S.SeaResumeHP=v end); S.SeaResumeHP=70
 Tabs.Sea:AddSlider("SeaRetreatHeight",{Title="Retreat height above sea (studs)", Default=500, Min=80, Max=600, Rounding=0}):OnChanged(function(v) S.SeaRetreatHeight=v end); S.SeaRetreatHeight=500
+Tabs.Sea:AddSlider("SeaBeastRetreatHeight",{Title="Retreat height vs sea beasts (studs, blast reaches far)", Default=1000, Min=200, Max=2000, Rounding=0}):OnChanged(function(v) S.SeaBeastRetreatHeight=v end); S.SeaBeastRetreatHeight=1000
 Tabs.Sea:AddSlider("RetreatEscapeSpeed",{Title="Retreat escape speed (studs/s, out of enemy range)", Default=300, Min=100, Max=600, Rounding=0}):OnChanged(function(v) S.RetreatEscapeSpeed=v end); S.RetreatEscapeSpeed=300
 Tabs.Sea:AddSlider("RetreatMoveSpeed",{Title="Retreat / return move speed (studs/s)", Default=100, Min=20, Max=200, Rounding=0}):OnChanged(function(v) S.RetreatMoveSpeed=v end); S.RetreatMoveSpeed=100
 Tabs.Sea:AddSlider("BeastPunchDelay",{Title="Sea beast punch delay (ms)", Default=50, Min=10, Max=300, Rounding=0}):OnChanged(function(v) S.BeastPunchDelay=v/1000 end); S.BeastPunchDelay=0.05
