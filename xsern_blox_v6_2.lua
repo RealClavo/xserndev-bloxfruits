@@ -2307,6 +2307,37 @@ do
         return d.Unit, P
     end
 
+    -- point L studs further along the grid route (far guidance for the 500-stud ray route; nil if no fresh route)
+    PL.goalPoint = function(cur, T, L)
+        local P = PL.path
+        if not P or tick() - P.at > 1.5 or (Vector3.new(P.T.X - T.X, 0, P.T.Z - T.Z)).Magnitude > 60 then return nil end
+        local pts = P.pts
+        if #pts < 2 then return nil end
+        local c = Vector3.new(cur.X, 0, cur.Z)
+        local bestSeg, bestD, bestT = 1, math.huge, 0
+        for s = 1, #pts - 1 do
+            local a, b = pts[s], pts[s + 1]
+            local ab = b - a
+            local L2 = ab:Dot(ab)
+            local t = L2 > 0 and math.clamp((c - a):Dot(ab) / L2, 0, 1) or 0
+            local d = (a + ab * t - c).Magnitude
+            if d < bestD then bestSeg, bestD, bestT = s, d, t end
+        end
+        local s = bestSeg
+        local p = pts[s] + (pts[s + 1] - pts[s]) * bestT
+        local left = L
+        while true do
+            local nxt = pts[s + 1]
+            local seg = (nxt - p).Magnitude
+            if seg >= left or s + 1 >= #pts then
+                if seg < 1e-3 then return nxt end
+                return p + (nxt - p).Unit * math.min(left, seg)
+            end
+            left -= seg
+            p = nxt
+            s += 1
+        end
+    end
     trackThread(task.spawn(function()
         while not X.Killed do
             task.wait(0.2)
@@ -2496,209 +2527,246 @@ local function hookInputModule()
                     end
                     local escaping = X._escapePoint ~= nil and (X._escapeUntil or 0) > tick() and effTargetVec == X._escapePoint
                     local inTiki = effTargetVec ~= BoatHack.sailTarget and not escaping  -- following recorded sluice path
-                    -- 360° PATH SCAN (v6.6): rays all around the boat (24 headings x hull width x 2 heights), cached 0.15 s.
-                    -- Every tick the boat picks the open heading closest to the target, with a margin from rock edges
-                    -- and a small preference for its current/previous heading so it doesn't flip-flop. Blocked
-                    -- headings are never chosen while any open one exists; in a dead end it backs off.
+                    -- RAY ROUTE (v6.8): what the boat can see within 500 studs decides where it goes.
+                    --  * 72 headings (5°): a box as wide as the hull (+6 studs each side) is shape-cast (Blockcast) along
+                    --    each heading at the waterline, so a heading only counts as open if the whole hull fits
+                    --  * plus the exact rock boxes from Map.SeaScenery (rocks a cast may not hit) and down-probes for beaches
+                    --  * route search inside the 500-stud circle: straight at the goal, one straight leg, or one leg out
+                    --    and a second leg to the goal (also shape-cast); cheapest = length + distance left + turning
+                    --  * the goal is 500 studs along the grid route (only guidance for islands far away), else the target
                     local function pathScan()
-                        local P = BoatHack._path or {at = 0, clear = {}, n = 48}  -- 7.5° steps: fine enough to find narrow gaps
-                        BoatHack._path = P
-                        local N = P.n
+                        local P = BoatHack._rpath or {at = 0, clear = {}, rocks = {}}
+                        BoatHack._rpath = P
+                        local N, LEN = 72, 500
+                        local now = tick()
                         local spd = 0
                         pcall(function() local v = engine.AssemblyLinearVelocity; spd = Vector3.new(v.X, 0, v.Z).Magnitude end)
-                        -- the boat sim moves the hull without physics velocity (log: need stayed at the 140 minimum while
-                        -- front dropped 222 -> 115 in 2 s), so measure real speed from position over time
-                        do
-                            local now = tick()
-                            if P.lastPos and now - P.lastT >= 0.25 then
-                                P.measSpd = (Vector3.new(cur.X, 0, cur.Z) - Vector3.new(P.lastPos.X, 0, P.lastPos.Z)).Magnitude / (now - P.lastT)
-                                P.lastPos, P.lastT = cur, now
-                            elseif not P.lastPos then P.lastPos, P.lastT = cur, now end
-                            spd = math.max(spd, P.measSpd or 0)
+                        if P.lastPos and now - P.lastT >= 0.25 then
+                            P.measSpd = Vector3.new(cur.X - P.lastPos.X, 0, cur.Z - P.lastPos.Z).Magnitude / (now - P.lastT)
+                            P.lastPos, P.lastT = cur, now
+                        elseif not P.lastPos then
+                            P.lastPos, P.lastT = cur, now
                         end
-                        local LEN = 3000  -- 3x the old radius; the route planner handles everything far away
-                        if tick() - P.at > 0.2 then
-                            P.at = tick()
-                            local map = workspace:FindFirstChild("Map")
-                            local rp = RaycastParams.new()
-                            rp.FilterType = Enum.RaycastFilterType.Include
-                            rp.FilterDescendantsInstances = map and {workspace.Terrain, map} or {workspace.Terrain}
-                            rp.IgnoreWater = true
-                            local wb = map and map:FindFirstChild("WaterBase-Plane")
-                            local waterY = wb and (wb.Position.Y + wb.Size.Y / 2) or X.seaY()
-                            local scenery = map and map:FindFirstChild("SeaScenery")
-                            local hw, halfLen = 20, 40
-                            pcall(function() local e = b:GetExtentsSize(); hw = math.clamp(math.min(e.X, e.Z) / 2 + 6, 12, 40); halfLen = math.clamp(math.max(e.X, e.Z) / 2, 20, 90) end)
-                            P.halfLen = halfLen
-                            -- ROCK LIST (geometry, not raycasts): Map.SeaScenery rocks can be CanQuery=false / non-colliding,
-                            -- so rays may miss them. Every rock part near us becomes a circle we test each heading against.
-                            if tick() - (P.rocksAt or 0) > 1 then
-                                P.rocksAt = tick(); P.rocks = {}
-                                local sc = map and map:FindFirstChild("SeaScenery")
-                                if sc then
-                                    for _, d in sc:GetDescendants() do
-                                        if d:IsA("BasePart") and d.Transparency < 0.9 then
-                                            local top = d.Position.Y + d.Size.Y / 2
-                                            local flatD = (Vector3.new(d.Position.X, 0, d.Position.Z) - Vector3.new(cur.X, 0, cur.Z)).Magnitude
-                                            local rad = math.max(d.Size.X, d.Size.Z) / 2
-                                            if top > waterY - 2 and flatD - rad < 1200 then  -- far rocks are in the planner grid
-                                                -- oriented box (not a circle): long thin rocks no longer close the gaps next to them
-                                                P.rocks[#P.rocks + 1] = {cf = d.CFrame, hx = d.Size.X / 2, hz = d.Size.Z / 2, x = d.Position.X, z = d.Position.Z, r = rad}
-                                            end
-                                        end
-                                    end
-                                end
-                            end
-                            for i = 1, N do
-                                local a = (i - 1) / N * math.pi * 2
-                                local dir = Vector3.new(math.cos(a), 0, math.sin(a))
-                                local perp = Vector3.new(-dir.Z, 0, dir.X)
-                                local best = LEN
-                                for _, off in ipairs({-hw, 0, hw}) do
-                                    for _, hgt in ipairs({1.5, 8}) do
-                                        local o = Vector3.new(cur.X, waterY + hgt, cur.Z) + perp * off
-                                        local h = workspace:Raycast(o, dir * (off == 0 and LEN or 1000), rp)
-                                        if h and h.Instance and h.Normal.Y < 0.8 and h.Position.Y > waterY + 0.5 then
-                                            local inst = h.Instance
-                                            local nm = inst.Name:lower()
-                                            local ok = not (nm:find("water") or nm:find("ocean") or nm:find("collider") or nm:find("zone"))
-                                            if ok and inst:IsA("BasePart") then
-                                                local isScen = scenery and inst:IsDescendantOf(scenery)
-                                                if inst.Transparency >= 0.9 or (not inst.CanCollide and not isScen) then ok = false end
-                                            end
-                                            if ok then best = math.min(best, (h.Position - o).Magnitude) end
-                                        end
-                                    end
-                                end
-                                -- LAND PROBE: beaches/flat islands give no wall hit (normal points up), so also cast DOWN
-                                -- along the heading every 50 studs; ground at/above the waterline = land at that distance
-                                for dstep = 25, math.min(best, 900), 75 do
-                                    local o = Vector3.new(cur.X, waterY + 150, cur.Z) + dir * dstep
-                                    local h = workspace:Raycast(o, Vector3.new(0, -200, 0), rp)
-                                    if h and h.Instance and h.Position.Y > waterY - 3 then
-                                        local inst = h.Instance
-                                        local nm = inst.Name:lower()
-                                        local invisible = inst:IsA("BasePart") and inst.Transparency >= 0.9
-                                        if not (invisible or nm:find("water") or nm:find("ocean") or nm:find("zone") or nm:find("collider")) then
-                                            best = math.min(best, dstep); break
-                                        end
-                                    end
-                                end
-                                -- rock circles (inflated by half the hull width)
-                                for _, rk in P.rocks or {} do
-                                    -- quick reject by bounding circle, then exact 2D slab test against the rock's box
-                                    local ox, oz = rk.x - cur.X, rk.z - cur.Z
-                                    local along = ox * dir.X + oz * dir.Z
-                                    local perpD = math.abs(ox * dir.Z - oz * dir.X)
-                                    if along > -rk.r and perpD < rk.r + hw and along - rk.r < best then
-                                        local lo = rk.cf:PointToObjectSpace(Vector3.new(cur.X, rk.cf.Position.Y, cur.Z))
-                                        local ld = rk.cf:VectorToObjectSpace(dir)
-                                        local ex, ez = rk.hx + hw, rk.hz + hw
-                                        local tmin, tmax = 0, best
-                                        local ok = true
-                                        for _, ax in ipairs({{lo.X, ld.X, ex}, {lo.Z, ld.Z, ez}}) do
-                                            local o0, d0, e0 = ax[1], ax[2], ax[3]
-                                            if math.abs(d0) < 1e-6 then
-                                                if math.abs(o0) > e0 then ok = false break end
-                                            else
-                                                local t1, t2 = (-e0 - o0) / d0, (e0 - o0) / d0
-                                                if t1 > t2 then t1, t2 = t2, t1 end
-                                                tmin, tmax = math.max(tmin, t1), math.min(tmax, t2)
-                                                if tmin > tmax then ok = false break end
-                                            end
-                                        end
-                                        if ok then best = math.min(best, tmin) end
-                                    end
-                                end
-                                -- clearance is measured from the boat centre: subtract the bow so "0" = bow touching
-                                P.clear[i] = math.max(best - halfLen, 0)
-                            end
-                        end
-                        local function idxOf(v) local a = math.atan2(v.Z, v.X); if a < 0 then a += math.pi * 2 end; return math.floor(a / (math.pi * 2) * N + 0.5) % N + 1 end
+                        spd = math.max(spd, P.measSpd or 0)
+                        local flat = Vector3.new(look.X, 0, look.Z)
+                        flat = flat.Magnitude > 0.01 and flat.Unit or Vector3.new(0, 0, -1)
                         local function dirOf(i) local a = (i - 1) / N * math.pi * 2; return Vector3.new(math.cos(a), 0, math.sin(a)) end
+                        local function idxOf(v) local a = math.atan2(v.Z, v.X); if a < 0 then a += math.pi * 2 end; return math.floor(a / (math.pi * 2) * N + 0.5) % N + 1 end
                         local function angBetween(u, v) return math.acos(math.clamp(u:Dot(v), -1, 1)) end
-                        local function safeClear(i)
-                            -- at speed a heading is only as open as its neighbours (margin for drift); slow (narrow
-                            -- passages) the hull-width rays/boxes are margin enough, so gaps stay usable
-                            local c = P.clear[i] or LEN
-                            if (P.measSpd or 0) < 70 then return c end
-                            local l = P.clear[(i - 2) % N + 1] or LEN; local r = P.clear[i % N + 1] or LEN
-                            return math.min(c, (l + c) / 2, (r + c) / 2)
-                        end
-                        local flat = Vector3.new(look.X, 0, look.Z); flat = flat.Magnitude > 0.01 and flat.Unit or Vector3.new(0, 0, -1)
-                        local want = toTgtUnit
-                        -- ROUTE (v6.7): direction from the A* route planner (6000-stud grid, replanned every 0.2 s in its
-                        -- own thread). Straight at the target only until the first grid exists (~1 s after starting).
-                        local PLr = X.planner
-                        local planned, pinfo = false, nil
-                        if PLr then
-                            PLr.req = {T = effTargetVec, at = tick()}
-                            local d, pi = PLr.steerDir(cur, spd, effTargetVec)
-                            if d then want, planned, pinfo = d, true, pi end
-                        end
-                        -- SAFETY LAYER (radial rays, 3000 studs): overrides the route ONLY when something the grid missed
-                        -- is within ~1.5 s of travel on the route heading. Far-away rocks never turn the boat early.
-                        local E = planned and math.clamp(spd * 1.5, 80, 300) or math.clamp(spd * 4, 160, 700)
-                        local function sweepMin(i)
-                            -- smallest clearance on every heading the bow passes while turning to heading i
-                            local cur0 = idxOf(flat)
-                            local diff = (i - cur0 + N / 2) % N - N / 2
-                            local m = LEN
-                            local stepI = diff >= 0 and 1 or -1
-                            local k = cur0
-                            for _ = 1, math.abs(diff) do
-                                k = (k - 1 + stepI) % N + 1
-                                m = math.min(m, P.clear[k] or LEN)
+                        local map = workspace:FindFirstChild("Map")
+                        local wb = map and map:FindFirstChild("WaterBase-Plane")
+                        local waterY = wb and (wb.Position.Y + wb.Size.Y / 2) or X.seaY()
+                        local scenery = map and map:FindFirstChild("SeaScenery")
+                        local hullHalf, halfLen = 16, 40
+                        pcall(function() local e = b:GetExtentsSize(); hullHalf = math.clamp(math.min(e.X, e.Z) / 2, 8, 35); halfLen = math.clamp(math.max(e.X, e.Z) / 2, 20, 90) end)
+                        local hw = hullHalf + 6
+                        local rp = RaycastParams.new()
+                        rp.FilterType = Enum.RaycastFilterType.Include
+                        rp.FilterDescendantsInstances = map and {workspace.Terrain, map} or {workspace.Terrain}
+                        rp.IgnoreWater = true
+                        local function obstacle(h)
+                            local inst = h and h.Instance
+                            if not inst then return false end
+                            local nm = inst.Name:lower()
+                            if nm:find("water") or nm:find("ocean") or nm:find("collider") or nm:find("zone") then return false end
+                            if inst:IsA("BasePart") then
+                                if inst.Transparency >= 0.9 then return false end
+                                if not inst.CanCollide and not (scenery and inst:IsDescendantOf(scenery)) then return false end
                             end
-                            return m
+                            return true
                         end
-                        local front = safeClear(idxOf(flat))
-                        local chosen, emerg, openCount = want, false, 0
-                        for i = 1, N do if safeClear(i) >= E then openCount += 1 end end
-                        if safeClear(idxOf(want)) < E then
-                            emerg = true
-                            local prev = P.prevDir or flat
-                            local bestI, bestScore
-                            for i = 1, N do
-                                local c = safeClear(i)
-                                if c >= E then
-                                    local d = dirOf(i)
-                                    local score = angBetween(d, want) + angBetween(d, flat) * 0.35 + angBetween(d, prev) * 0.25 - (c / LEN) * 0.25
-                                    if sweepMin(i) < math.min(E * 0.4, 100) then score = score + 3 end
-                                    if not bestScore or score < bestScore then bestI, bestScore = i, score end
+                        -- rock boxes within reach (refreshed every 0.5 s): footprint = the two most horizontal axes
+                        if now - (P.rocksAt or 0) > 0.5 then
+                            P.rocksAt = now
+                            local list = {}
+                            if scenery then
+                                for _, d in scenery:GetDescendants() do
+                                    if d:IsA("BasePart") and d.Transparency < 0.9 then
+                                        local cf, sz = d.CFrame, d.Size
+                                        local ax = {{cf.RightVector, sz.X / 2}, {cf.UpVector, sz.Y / 2}, {cf.LookVector, sz.Z / 2}}
+                                        local vy = math.abs(ax[1][1].Y) * ax[1][2] + math.abs(ax[2][1].Y) * ax[2][2] + math.abs(ax[3][1].Y) * ax[3][2]
+                                        local r = sz.Magnitude / 2
+                                        local fd = Vector3.new(d.Position.X - cur.X, 0, d.Position.Z - cur.Z).Magnitude
+                                        if d.Position.Y + vy > waterY - 2 and d.Position.Y - vy < waterY + 60 and fd - r < 2 * LEN + 100 then
+                                            table.sort(ax, function(p1, p2) return math.abs(p1[1].Y) < math.abs(p2[1].Y) end)
+                                            local f = {x = d.Position.X, z = d.Position.Z, r = r}
+                                            for k = 1, 2 do
+                                                local v = Vector3.new(ax[k][1].X, 0, ax[k][1].Z)
+                                                local m = v.Magnitude
+                                                if m < 1e-3 then v, m = Vector3.new(1, 0, 0), 1 end
+                                                f["a" .. k .. "x"], f["a" .. k .. "z"], f["e" .. k] = v.X / m, v.Z / m, ax[k][2]
+                                            end
+                                            list[#list + 1] = f
+                                        end
+                                    end
                                 end
                             end
-                            if not bestI then
-                                local bc
-                                for i = 1, N do local c = safeClear(i); if not bc or c > bc then bc, bestI = c, i end end
-                            end
-                            chosen = dirOf(bestI)
+                            P.rocks = list
                         end
+                        -- distance along a leg to the first rock box (box inflated by hw); 2D slab test, pure arithmetic
+                        local function rockDist(o, dir, len)
+                            local best = len
+                            for _, rk in P.rocks do
+                                local ox, oz = rk.x - o.X, rk.z - o.Z
+                                local along = ox * dir.X + oz * dir.Z
+                                if along > -rk.r - hw and along - rk.r - hw < best and math.abs(ox * dir.Z - oz * dir.X) < rk.r + hw then
+                                    local tmin, tmax, hit = 0, best, true
+                                    for k = 1, 2 do
+                                        local axx, azz, e = rk["a" .. k .. "x"], rk["a" .. k .. "z"], rk["e" .. k] + hw
+                                        local o0 = -(ox * axx + oz * azz)
+                                        local d0 = dir.X * axx + dir.Z * azz
+                                        if math.abs(d0) < 1e-6 then
+                                            if math.abs(o0) > e then hit = false break end
+                                        else
+                                            local t1, t2 = (-e - o0) / d0, (e - o0) / d0
+                                            if t1 > t2 then t1, t2 = t2, t1 end
+                                            if t1 > tmin then tmin = t1 end
+                                            if t2 < tmax then tmax = t2 end
+                                            if tmin > tmax then hit = false break end
+                                        end
+                                    end
+                                    if hit then best = tmin end
+                                end
+                            end
+                            return best
+                        end
+                        local boxSize = Vector3.new(hw * 2, 13, 4)
+                        -- free distance from o along dir (hull box cast + rock boxes + beach probes every `probe` studs)
+                        local function cast(o, dir, len, probe)
+                            local best = len
+                            local start = Vector3.new(o.X, waterY + 7.5, o.Z)
+                            local travelled = 0
+                            for _ = 1, 4 do
+                                local s0 = start + dir * travelled
+                                local h = workspace:Blockcast(CFrame.lookAt(s0, s0 + dir), boxSize, dir * (len - travelled), rp)
+                                if not h then break end
+                                if obstacle(h) then best = travelled + h.Distance break end
+                                travelled += h.Distance + 3   -- water / zone / invisible part: look past it
+                                if travelled >= len then break end
+                            end
+                            best = math.min(best, rockDist(o, dir, best))
+                            for d = 30, best, probe do
+                                local pr = Vector3.new(o.X + dir.X * d, waterY + 150, o.Z + dir.Z * d)
+                                local h = workspace:Raycast(pr, Vector3.new(0, -153, 0), rp)
+                                if h and obstacle(h) then best = math.min(best, math.max(d - 20, 0)) break end
+                            end
+                            return best
+                        end
+                        -- SCAN + ROUTE SEARCH every 0.12 s; the chosen heading is held in between
+                        if now - P.at > 0.12 or not P.choice then
+                            P.at = now
+                            for i = 1, N do P.clear[i] = math.max(cast(cur, dirOf(i), LEN, 50) - halfLen, 0) end
+                            local goal = effTargetVec
+                            if X.planner then
+                                X.planner.req = {T = effTargetVec, at = now}
+                                local gp = X.planner.goalPoint(cur, effTargetVec, LEN)
+                                if gp then goal = gp end
+                            end
+                            local c0 = Vector3.new(cur.X, 0, cur.Z)
+                            local g0 = Vector3.new(goal.X, 0, goal.Z)
+                            local gDist = (g0 - c0).Magnitude
+                            local need = math.clamp(spd * 2, 100, LEN - halfLen)       -- first leg open ~2 s ahead
+                            local turnNeed = math.clamp(spd * 0.8, 40, 200)             -- bow sweep while turning
+                            local prev = P.prevDir or flat
+                            local cur0 = idxOf(flat)
+                            local function sweepMin(i)
+                                local diff = (i - cur0 + N / 2) % N - N / 2
+                                local m, k, st = LEN, cur0, diff >= 0 and 1 or -1
+                                for _ = 1, math.abs(diff) do k = (k - 1 + st) % N + 1; m = math.min(m, P.clear[k]) end
+                                return m
+                            end
+                            local function turnCost(d) return angBetween(d, flat) * 80 + angBetween(d, prev) * 60 end
+                            local bestF, bestDir, bestDesc = nil, nil, nil
+                            local function offer(f, d, desc) if not bestF or f < bestF then bestF, bestDir, bestDesc = f, d, desc end end
+                            -- (A) straight at the goal
+                            local directOK = false
+                            if gDist > 1 then
+                                local dG = (g0 - c0).Unit
+                                local L = math.min(gDist, LEN)
+                                local cl = cast(cur, dG, L, 50)
+                                local iG = idxOf(dG)
+                                if cl >= L - 1 and sweepMin(iG) >= math.min(turnNeed, gDist) then
+                                    directOK = true
+                                    offer(gDist + turnCost(dG), dG, "direct")
+                                end
+                            end
+                            -- (B) one straight leg along every open heading
+                            local open = 0
+                            for i = 1, N do
+                                local c = P.clear[i]
+                                if c >= need or c + halfLen >= gDist then
+                                    open += 1
+                                    local d = dirOf(i)
+                                    local reach = math.min(c + halfLen, LEN)
+                                    local e1 = c0 + d * reach
+                                    local f = reach + (g0 - e1).Magnitude + turnCost(d)
+                                    if reach < LEN - 1 and reach < gDist then f += 300 end      -- leg ends at an obstacle
+                                    if sweepMin(i) < turnNeed then f += 2000 end                 -- bow would hit while turning
+                                    offer(f, d, string.format("leg %d°", math.floor((i - 1) * 360 / N)))
+                                end
+                            end
+                            -- (C) two legs: out along an open heading, then straight to the goal (only if direct is blocked)
+                            if not directOK then
+                                for i = 1, N, 2 do
+                                    local c = P.clear[i]
+                                    if c >= need then
+                                        local d = dirOf(i)
+                                        local swPen = sweepMin(i) < turnNeed and 2000 or 0
+                                        for _, d1 in {120, 240, 360} do
+                                            if d1 <= c + halfLen - 40 then
+                                                local p = c0 + d * d1
+                                                local v2 = g0 - p
+                                                local L2 = math.min(v2.Magnitude, LEN)
+                                                if L2 > 1 then
+                                                    local u2 = v2.Unit
+                                                    local c2 = cast(p, u2, L2, 100)
+                                                    local e2 = p + u2 * c2
+                                                    local f = d1 + c2 + (g0 - e2).Magnitude + turnCost(d) + swPen
+                                                    if c2 < L2 - 1 then f += 300 end
+                                                    -- the corner itself costs a little (the boat has to turn there)
+                                                    f += angBetween(d, u2) * 30
+                                                    offer(f, d, string.format("2 legs %d° %d studs then goal", math.floor((i - 1) * 360 / N), d1))
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                            if not bestDir then
+                                -- boxed in: most open heading
+                                local bc, bi
+                                for i = 1, N do if not bc or P.clear[i] > bc then bc, bi = P.clear[i], i end end
+                                bestDir, bestDesc = dirOf(bi), "boxed in -> most open"
+                            end
+                            P.choice, P.desc, P.open, P.need, P.boxed = bestDir, bestDesc, open, need, open == 0
+                            P.goalDist = gDist
+                        end
+                        local chosen = P.choice
                         P.prevDir = chosen
+                        local front = P.clear[idxOf(flat)] or LEN
                         local cross = flat.X * chosen.Z - flat.Z * chosen.X
                         local ang = math.atan2(cross, flat:Dot(chosen))
-                        -- big turns: commit to ONE side for 2 s (log showed +130° / -125° flip-flop around 180°)
+                        -- big turns: commit to ONE side for 2 s (no flip-flop around 180°)
                         if math.abs(ang) > math.rad(90) then
-                            if P.turnSide and tick() - (P.turnAt or 0) < 2 then
+                            if P.turnSide and now - (P.turnAt or 0) < 2 then
                                 ang = P.turnSide * math.abs(ang)
                             else
-                                P.turnSide, P.turnAt = (ang >= 0 and 1 or -1), tick()
+                                P.turnSide, P.turnAt = (ang >= 0 and 1 or -1), now
                             end
                         end
-                        -- FULL THROTTLE at all times (no speed governor any more). Only a bow that is actually touching
-                        -- something backs straight off, with hysteresis so it doesn't bump the same rock again.
-                        local thr = 127
-                        if front < 25 and not P.revUntil then P.revUntil = tick() + 3 end
+                        -- full throttle; only when NO heading is open for ~2 s of travel the boat coasts (60), and a bow
+                        -- that touches something backs straight off (with hysteresis)
+                        local thr = P.boxed and 60 or 127
+                        if front < 25 and not P.revUntil then P.revUntil = now + 3 end
                         if P.revUntil then
-                            if tick() < P.revUntil and front < 90 then thr = -127 else P.revUntil = nil end
+                            if now < P.revUntil and front < 90 then thr = -127 else P.revUntil = nil end
                         end
-                        if (X._pathLog or 0) + 2 < tick() then
-                            X._pathLog = tick()
-                            dbg("sail", string.format("PATH route=%s front=%.0f safety=%.0f spd=%.0f open=%d/%d%s -> turn %.0f° thr=%d",
-                                planned and string.format("%s(%d corners, %.1fs old)", pinfo.status, #pinfo.pts, tick() - pinfo.at) or "none(straight)",
-                                front, E, spd, openCount, N, emerg and " SAFETY-OVERRIDE" or "", math.deg(ang), thr), true)
+                        if (X._pathLog or 0) + 2 < now then
+                            X._pathLog = now
+                            dbg("sail", string.format("RAY route=%s | goal %.0f studs | open %d/%d (need %.0f) front=%.0f spd=%.0f rocks=%d -> turn %.0f° thr=%d",
+                                tostring(P.desc), P.goalDist or 0, P.open or 0, N, P.need or 0, front, spd, #P.rocks, math.deg(ang), thr), true)
                         end
-                        BoatHack._ahead, BoatHack._block = front, E
+                        BoatHack._ahead, BoatHack._block = front, P.need
                         return ang, thr
                     end
                     local obstAng, pathThr = 0, nil
@@ -5943,66 +6011,164 @@ for _, tab in pairs(Tabs) do
     end
 end
 ----[ MAIN ]----
--- AUTO OBSERVATION / V3 / V4 (VERIFIED from the dump):
---  * StarterCharacterScripts/Observation.lua: E toggles Global.OM (ObservationManager) and fires
---    Remotes.CommE("Ken", active); needs the "Ken" tag on the character, blocked while a "KenDisabled" child
---    exists; Remotes.DisableKen fires when it breaks (game blocks re-enable for 5 s). Events.IsObservationActive = state.
---  * StarterCharacterScripts/RaceAbility.lua: T fires Remotes.CommE("ActivateAbility") when one of the race
---    ability tools is in the backpack/character.
---  * Controllers/UI/RaceV4Button.lua: Y fires Events.ActivateRaceV4 (BindableEvent) when the "Awakening" tool
---    exists, Character.RaceEnergy.Value >= 1 and Character.RaceTransformed.Value is false.
-do
-    local RaceAbilityTools = {"Last Resort", "Agility", "Water Body", "Heavenly Blood", "Heightened Senses", "Energy Core", "Primordial Reign"}
-    local kenBlockedUntil, kenTryAt, v3At, v4At = 0, 0, 0, 0
-    pcall(function()
-        trackConn(RS.Remotes:WaitForChild("DisableKen", 5).OnClientEvent:Connect(function() kenBlockedUntil = tick() + 6 end))
-    end)
-    local function hasTool(c, name) return LP.Backpack:FindFirstChild(name) or (c and c:FindFirstChild(name)) end
-    local function inFight() return tick() - math.max(X._combatAt or 0, X._seaFightAt or 0, X._hitAt or 0) < 4 end
+-- AUTO OBSERVATION / AUTO V3 / AUTO V4 - three separate features, each in its own thread (v6.8 rewrite).
+-- Old version ran all three in one loop and asked the game's IsObservationActive BindableFunction for the Ken state:
+-- that call never returns once its handler is gone (respawn), which froze the loop -> none of the three did anything.
+-- VERIFIED from the dump:
+--  * Observation.lua: E toggles Global.OM and fires Remotes.CommE("Ken", active); needs the "Ken" tag on the
+--    character, blocked while a "KenDisabled" child exists; Remotes.DisableKen fires when it breaks.
+--  * RaceAbility.lua: T fires Remotes.CommE("ActivateAbility") when a race ability tool is in backpack/character.
+--  * RaceV4Button.lua: transform needs the "Awakening" tool, Character.RaceEnergy.Value >= 1 and
+--    Character.RaceTransformed.Value == false; the mobile button fires Events.ActivateRaceV4. The PC Y handler lives
+--    in the Awakening tool (not in the dump) -> we try the event, then the Y key, then using the tool, and verify.
+X.pressKey = function(key)
+    if UIS:GetFocusedTextBox() then return false end  -- never type into chat
+    pcall(function() VIM:SendKeyEvent(true, key, false, game); task.wait(0.06); VIM:SendKeyEvent(false, key, false, game) end)
+    return true
+end
+X.alive = function()
+    local c = LP.Character
+    local h = c and c:FindFirstChildOfClass("Humanoid")
+    return c, h and h.Health > 0 and h or nil
+end
+do  -- AUTO OBSERVATION
+    local blockedUntil, nextTry, logNoKen = 0, 0, 0
+    pcall(function() trackConn(RS.Remotes:WaitForChild("DisableKen", 5).OnClientEvent:Connect(function() blockedUntil = tick() + 6 end)) end)
+    -- Ken state without ever blocking: the BindableFunction call runs in its own thread with a 0.5 s timeout
+    local function kenActive()
+        local res, done = nil, false
+        task.spawn(function()
+            local ok, v = pcall(function() return RS.Events.IsObservationActive:Invoke() end)
+            if ok then res = v end
+            done = true
+        end)
+        local t = tick()
+        while not done and tick() - t < 0.5 do task.wait() end
+        if res ~= nil then return res end
+        local ok, v = pcall(function() local om = require(RS.Global).OM; return om and om.active end)
+        if ok and v ~= nil then return v end
+        return nil
+    end
     trackThread(task.spawn(function()
         while not X.Killed do
             task.wait(0.5)
-            local c = LP.Character
-            local h = c and c:FindFirstChildOfClass("Humanoid")
-            if F.MasterToggle ~= false and c and h and h.Health > 0 then
-                -- OBSERVATION
-                if F.AutoObservation and c:HasTag("Ken") and not c:FindFirstChild("KenDisabled") and tick() > kenBlockedUntil and tick() > kenTryAt then
-                    local okA, active = pcall(function() return RS.Events.IsObservationActive:Invoke() end)
-                    if okA and not active then
-                        kenTryAt = tick() + 2
-                        pcall(function()
-                            local om = require(RS.Global).OM
-                            if om and not om.active then om.radius = 0; om:setActive(true) end
-                        end)
-                        pcall(function() CommE:FireServer("Ken", true) end)
-                        pcall(function()
-                            local HUD = require(RS.Controllers.UI.HUD)
-                            local btn = HUD.IsInitialized and HUD:GetContextButton("BoundActionKen")
-                            if btn then btn.setSelected(true) end
-                        end)
-                        dbg("main", "AUTO OBSERVATION: turned observation haki on", true)
-                    end
+            local ok, err = pcall(function()
+                if not F.AutoObservation or F.MasterToggle == false then return end
+                local c, h = X.alive()
+                if not h or tick() < blockedUntil or tick() < nextTry then return end
+                if not c:HasTag("Ken") then
+                    if tick() > logNoKen then logNoKen = tick() + 30; dbg("main", "AUTO OBSERVATION: this character has no observation haki (no Ken tag)", true) end
+                    return
                 end
-                -- V3 RACE ABILITY (only while fighting)
-                if F.AutoRaceV3 and inFight() and tick() > v3At then
-                    local tool
-                    for _, n in RaceAbilityTools do if hasTool(c, n) then tool = n break end end
-                    if tool then
-                        v3At = tick() + 6  -- real cooldown unknown: the server ignores early presses
-                        pcall(function() CommE:FireServer("ActivateAbility") end)
-                        dbg("main", "AUTO V3: ActivateAbility (" .. tool .. ")", true)
-                    end
+                if c:FindFirstChild("KenDisabled") then return end
+                local active = kenActive()
+                if active == true then return end
+                nextTry = tick() + 2
+                X.pressKey(Enum.KeyCode.E)  -- the game's own E handler: OM on + remote + HUD button
+                task.wait(0.7)
+                local now = kenActive()
+                if now == true then
+                    dbg("main", "AUTO OBSERVATION: on (E key)", true)
+                else
+                    -- fallback: the same thing the E handler does, done directly
+                    pcall(function() local om = require(RS.Global).OM; if om and not om.active then om.radius = 0; om:setActive(true) end end)
+                    pcall(function() CommE:FireServer("Ken", true) end)
+                    dbg("main", "AUTO OBSERVATION: E key did not turn it on (state " .. tostring(now) .. ") -> direct OM + CommE(Ken, true)", true)
                 end
-                -- V4 TRANSFORM (full race bar)
-                if F.AutoRaceV4 and tick() > v4At and hasTool(c, "Awakening") then
-                    local en, tr = c:FindFirstChild("RaceEnergy"), c:FindFirstChild("RaceTransformed")
-                    if en and en.Value >= 1 and not (tr and tr.Value) then
-                        v4At = tick() + 3
-                        pcall(function() RS.Events.ActivateRaceV4:Fire() end)
-                        dbg("main", string.format("AUTO V4: bar full (%.2f) -> ActivateRaceV4", en.Value), true)
-                    end
+            end)
+            if not ok then dbg("main", "AUTO OBSERVATION error: " .. tostring(err), true) end
+        end
+    end))
+end
+do  -- AUTO V3 (race ability, only while fighting)
+    local RaceAbilityTools = {"Last Resort", "Agility", "Water Body", "Heavenly Blood", "Heightened Senses", "Energy Core", "Primordial Reign"}
+    local nextUse, logNoTool = 0, 0
+    trackThread(task.spawn(function()
+        while not X.Killed do
+            task.wait(0.4)
+            local ok, err = pcall(function()
+                if not F.AutoRaceV3 or F.MasterToggle == false then return end
+                local c, h = X.alive()
+                if not h or tick() < nextUse then return end
+                local fighting = tick() - math.max(X._combatAt or 0, X._seaFightAt or 0, X._hitAt or 0) < 4
+                if not fighting then return end
+                local bp = LP:FindFirstChildOfClass("Backpack")
+                local tool
+                for _, n in RaceAbilityTools do
+                    if (bp and bp:FindFirstChild(n)) or c:FindFirstChild(n) then tool = n break end
                 end
-            end
+                if not tool then
+                    if tick() > logNoTool then logNoTool = tick() + 30; dbg("main", "AUTO V3: no race ability tool (V3 not unlocked?)", true) end
+                    return
+                end
+                nextUse = tick() + 6  -- real cooldown unknown: the server ignores early presses
+                if X.pressKey(Enum.KeyCode.T) then
+                    dbg("main", "AUTO V3: T pressed (" .. tool .. ")", true)
+                else
+                    pcall(function() CommE:FireServer("ActivateAbility") end)
+                    dbg("main", "AUTO V3: chat focused -> CommE(ActivateAbility) (" .. tool .. ")", true)
+                end
+            end)
+            if not ok then dbg("main", "AUTO V3 error: " .. tostring(err), true) end
+        end
+    end))
+end
+do  -- AUTO V4 (transform when the race bar is full)
+    local nextTry, logState, method = 0, 0, nil
+    local function transformed(c) local tr = c:FindFirstChild("RaceTransformed"); return tr and tr.Value == true end
+    local function waitTransformed(c, secs)
+        local t = tick()
+        while tick() - t < secs do if transformed(c) then return true end task.wait(0.1) end
+        return transformed(c)
+    end
+    local tries = {
+        {"ActivateRaceV4 event", function() RS.Events.ActivateRaceV4:Fire() end},
+        {"Y key", function() X.pressKey(Enum.KeyCode.Y) end},
+        {"Awakening tool", function(c)
+            local h = c:FindFirstChildOfClass("Humanoid")
+            local bp = LP:FindFirstChildOfClass("Backpack")
+            local tool = c:FindFirstChild("Awakening") or (bp and bp:FindFirstChild("Awakening"))
+            if not tool or not h then return end
+            local prev = c:FindFirstChildOfClass("Tool")
+            h:EquipTool(tool); task.wait(0.15)
+            pcall(function() tool:Activate() end)
+            task.wait(0.3)
+            if prev and prev ~= tool and prev.Parent then h:EquipTool(prev) end
+        end},
+    }
+    trackThread(task.spawn(function()
+        while not X.Killed do
+            task.wait(0.5)
+            local ok, err = pcall(function()
+                if not F.AutoRaceV4 or F.MasterToggle == false then return end
+                local c, h = X.alive()
+                if not h or tick() < nextTry then return end
+                local bp = LP:FindFirstChildOfClass("Backpack")
+                local hasAw = c:FindFirstChild("Awakening") or (bp and bp:FindFirstChild("Awakening"))
+                local en = c:FindFirstChild("RaceEnergy")
+                if not hasAw or not en then
+                    if tick() > logState then logState = tick() + 30; dbg("main", string.format("AUTO V4: waiting (Awakening tool=%s, RaceEnergy=%s)", tostring(hasAw ~= nil), en and string.format("%.2f", en.Value) or "missing"), true) end
+                    return
+                end
+                if en.Value < 1 or transformed(c) then return end
+                nextTry = tick() + 3
+                -- the method that worked last time goes first
+                local order = {}
+                if method then for _, t in tries do if t[1] == method then order[1] = t end end end
+                for _, t in tries do if t[1] ~= method then order[#order + 1] = t end end
+                for _, t in order do
+                    pcall(t[2], c)
+                    if waitTransformed(c, 1.5) then
+                        method = t[1]
+                        dbg("main", "AUTO V4: transformed via " .. t[1], true)
+                        return
+                    end
+                    dbg("main", "AUTO V4: " .. t[1] .. " did not transform, trying the next way", true)
+                end
+                dbg("main", "AUTO V4: no method transformed (bar " .. string.format("%.2f", en.Value) .. ")", true)
+                nextTry = tick() + 10
+            end)
+            if not ok then dbg("main", "AUTO V4 error: " .. tostring(err), true) end
         end
     end))
 end
