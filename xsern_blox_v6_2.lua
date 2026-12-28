@@ -520,6 +520,46 @@ getgenv().xSern_nativeSingle = function(pos, useSkills)
         pcall(function() VIM:SendKeyEvent(true, k, false, game); task.wait(0.05); VIM:SendKeyEvent(false, k, false, game) end)
     end
 end
+-- PER-FEATURE ATTACKERS: every feature gets its OWN attacker instance (own skill timer, skill index,
+-- weapon rotation, weapon choice and options). Only the raw input (camera aim + VIM click/key) is the
+-- game's single input path; no state is shared between features, so they can't step on each other.
+-- cfg = {weapon = fn->"All"|tooltip, m1 = fn->tooltip (All mode), skills = fn->bool, gap = fn->sec}
+getgenv().xSern_newAttacker = function(name, cfg)
+    local A = {name = name, skillAt = 0, skillIdx = 0, rot = {w = 1, k = 0, n = 0}}
+    local function press(k) pcall(function() VIM:SendKeyEvent(true, k, false, game); task.wait(0.05); VIM:SendKeyEvent(false, k, false, game) end) end
+    function A.hit(pos)
+        local wsel = cfg.weapon and cfg.weapon() or "Melee"
+        local useSkills = cfg.skills and cfg.skills()
+        if wsel == "All" then
+            local R = A.rot
+            R.n += 1
+            if R.n % 2 == 0 or not useSkills then
+                local m1w = cfg.m1 and cfg.m1() or "Melee"
+                if hasTip(m1w) then equipByTooltip(m1w) end
+                nativeM1(pos)
+                return
+            end
+            for _ = 1, #RotWeapons do
+                if R.k >= #SkillKeys then R.k = 0; R.w = R.w % #RotWeapons + 1 end
+                if hasTip(RotWeapons[R.w]) then break end
+                R.k = #SkillKeys
+            end
+            local w = RotWeapons[R.w]
+            if not hasTip(w) then nativeM1(pos); return end
+            equipByTooltip(w); R.k += 1; aimAt(pos); press(SkillKeys[R.k])
+            return
+        end
+        if wsel then equipByTooltip(wsel) end
+        nativeM1(pos)
+        local gap = cfg.gap and cfg.gap() or 0.6
+        if useSkills and A.skillAt + gap < tick() then
+            A.skillAt = tick()
+            A.skillIdx = A.skillIdx % #SkillKeys + 1
+            aimAt(pos); press(SkillKeys[A.skillIdx])
+        end
+    end
+    return A
+end
 getgenv().xSern_nativeAttack = function(pos)
     if (F.SeaWeapon or "All") == "All" then rotationAttack(pos) return end
     nativeM1(pos); nativeSkills(pos)
@@ -541,7 +581,10 @@ local function attackNearby(range, mode)
     if mode ~= "native" then  -- default (farm, mastery, boss, elite, combat): the user-tested registerHit path with the CURRENT weapon
         registerHit(parts, parts[1][1]:FindFirstChild("Head") or parts[1][2]); return
     end
-    getgenv().xSern_nativeAttack(parts[1][2].Position)
+    X._seaAtk = X._seaAtk or getgenv().xSern_newAttacker("sea", {
+        weapon = function() return F.SeaWeapon or "All" end, m1 = function() return F.SeaM1Weapon or "Melee" end,
+        skills = function() return F.SeaUseSkills ~= false end, gap = function() return S.SkillGap or 0.6 end})
+    X._seaAtk.hit(parts[1][2].Position)
 end
 
 --==[ FINDERS ]==--
@@ -633,7 +676,10 @@ do
         if dist(target.HumanoidRootPart) <= (S.AttackRange or 80) then
             if ranged then
                 -- VERIFIED U31: guns fire via RE/ShootGunEvent from the game's own mouse-aim path, not RegisterHit
-                getgenv().xSern_nativeSingle(target.HumanoidRootPart.Position, F.MasterySkills ~= false)
+                X._masteryAtk = X._masteryAtk or getgenv().xSern_newAttacker("mastery", {
+                    weapon = function() return nil end,  -- mastery equips its own weapon above
+                    skills = function() return F.MasterySkills ~= false end, gap = function() return S.SkillGap or 0.6 end})
+                X._masteryAtk.hit(target.HumanoidRootPart.Position)
             else
                 attackNearby()
             end
@@ -1184,7 +1230,10 @@ local function seaBeastM1(sb)
     local maxTime = 60  -- max 1 min per beast
     local t0 = tick()
     while sb and sb.Parent and (sbHealth(sb) or 0) > 0 and (tick() - t0) < maxTime and not X.Killed do
-        pcall(function() getgenv().xSern_nativeAttack(root.Position) end)
+        X._beastAtk = X._beastAtk or getgenv().xSern_newAttacker("sea_beast", {
+            weapon = function() return F.SeaWeapon or "All" end, m1 = function() return F.SeaM1Weapon or "Melee" end,
+            skills = function() return F.SeaUseSkills ~= false end, gap = function() return S.SkillGap or 0.6 end})
+        pcall(X._beastAtk.hit, root.Position)
         task.wait(S.RaidPunchDelay or 0.05)
     end
     lock:Disconnect()
@@ -2305,6 +2354,38 @@ trackConn(LP.CharacterAdded:Connect(function(c)
     X._lastBoat = nil
 end))
 
+--==[ FISH PUNCH (sea fish: Shark / Piranha / Terrorshark) ]==--
+X.fishPunch = function(target)
+    local hum = target:FindFirstChildOfClass("Humanoid"); local tr = target:FindFirstChild("HumanoidRootPart")
+    if not hum or not tr or hum.Health <= 0 then return end
+    local function hoverPos() return X.aboveWater(tr.Position + Vector3.new(0, S.SeaHoverHeight or 14, 0)) end
+    local _, r, h = getChar(); if not r or not h then return end
+    local flat = (Vector3.new(r.Position.X, 0, r.Position.Z) - Vector3.new(tr.Position.X, 0, tr.Position.Z)).Magnitude
+    if flat > 40 then X._seaHover = nil; tween(hoverPos(), S.TweenSpeed or 170); task.wait(0.1); return end
+    stopTween()
+    pcall(sethiddenproperty, LP, "SimulationRadius", math.huge)
+    X._fishAtk = X._fishAtk or getgenv().xSern_newAttacker("sea_fish", {
+        weapon = function() return F.SeaWeapon or "All" end, m1 = function() return F.SeaM1Weapon or "Melee" end,
+        skills = function() return F.SeaUseSkills ~= false end, gap = function() return S.SkillGap or 0.6 end})
+    h.PlatformStand = true
+    local lock = RunService.Heartbeat:Connect(function()
+        local _, r2 = getChar()
+        if r2 and tr.Parent and hum.Health > 0 then
+            local hp = hoverPos()
+            X._seaHover = hp; X._seaHoverAt = tick(); X._seaFightAt = tick()
+            r2.CFrame = CFrame.new(hp); r2.AssemblyLinearVelocity = Vector3.zero; r2.AssemblyAngularVelocity = Vector3.zero
+        end
+    end)
+    local t0 = tick()
+    while hum.Health > 0 and tr.Parent and tick() - t0 < 30 and F.AutoSeaEvent and not X.Killed do
+        pcall(X._fishAtk.hit, tr.Position)
+        task.wait(S.FishPunchDelay or 0.05)
+    end
+    lock:Disconnect()
+    if h.Parent then h.PlatformStand = false end
+    X.probe("seafight", "%s done hp=%s depth=%.0f (%.1fs)", target.Name, tostring(hum.Health), tr.Position.Y - X.seaY(), tick() - t0)
+end
+
 --==[ BOAT HP WATCHER ]==--
 -- Runs independent of the sea loop so it also fires during fights / Leviathan / long sails.
 -- Reset = leave the low boat, go to the Boat Dealer, buy F.BoatType again, sit at the helm.
@@ -2434,26 +2515,9 @@ local function autoSeaEvent()
                     task.wait(0.5)
                     seaBeastM1(target)
                 elseif target:FindFirstChild("HumanoidRootPart") then
-                    -- fish (Terrorshark/Shark/Piranha) swim UNDER water: hover above the surface right over them and
-                    -- attack their real position (M1 + skills aimed down). Distance is measured flat (XZ), not 3D.
-                    local tr = target.HumanoidRootPart
-                    local hover = X.aboveWater(tr.Position + Vector3.new(0, S.SeaHoverHeight or 14, 0))
-                    local _, myR = getChar()
-                    local flat = myR and (Vector3.new(myR.Position.X, 0, myR.Position.Z) - Vector3.new(tr.Position.X, 0, tr.Position.Z)).Magnitude or math.huge
-                    if flat > 25 then
-                        X._seaHover = nil
-                        tween(hover, S.TweenSpeed or 170)
-                    elseif myR then
-                        stopTween()
-                        X._seaHover = hover; X._seaHoverAt = tick()  -- floor guard holds this every frame
-                        pcall(function() myR.CFrame = CFrame.new(hover); myR.AssemblyLinearVelocity = Vector3.zero end)
-                    end
-                    if flat <= 60 then
-                        if (F.SeaWeapon or "All") ~= "All" then equipByTooltip(F.SeaWeapon) end
-                        getgenv().xSern_nativeAttack(tr.Position)
-                    end
-                    X.probe("seafight", "%s flat=%.0f depth=%.0f hover=%s", target.Name, flat, tr.Position.Y - X.seaY(), X.ser(hover))
-                    task.wait(0.1)
+                    -- FISH PUNCH (own feature, modelled on the raid punch but separate): lock above the fish every
+                    -- frame (clamped above the sea surface), PlatformStand, own attacker + own delay slider.
+                    X.fishPunch(target)
                 else
                     tpToSeaBeast(target)
                 end
@@ -2566,7 +2630,9 @@ function U.collectGift(g)
     local t0 = tick()
     while g.Parent and (g:GetAttribute("GiftBoxState") or "Idle") == "Idle" and tick() - t0 < 10 and F.AutoChristmas do
         if dist(core) > 12 then tween(core.Position + Vector3.new(0, 3, 4), S.TweenSpeed or 170) end
-        getgenv().xSern_nativeSingle(core.Position, false)
+        X._xmasBoxAtk = X._xmasBoxAtk or getgenv().xSern_newAttacker("xmas_box", {
+            weapon = function() return F.RaidWeapon or "Melee" end, skills = function() return false end})
+        X._xmasBoxAtk.hit(core.Position)
         task.wait(0.25)
     end
     dbg("xmas", string.format("giftbox hits %s -> %s, state=%s (%.1fs)", tostring(h0), tostring(g:GetAttribute("GiftBoxHits")),
@@ -2582,7 +2648,7 @@ function U.collectGift(g)
         end
         if not mob then break end
         dbg("xmas", "gift thief: " .. mob.Name, true)
-        X.slowPunch(mob, 8)
+        X.xmasPunch(mob, 8)
     end
     return true
 end
@@ -2996,7 +3062,7 @@ local function autoChristmas()
         local k = U.findKrampus()
         if k and k:FindFirstChild("HumanoidRootPart") then
             dbg("xmas","boss: " .. k.Name, true)
-            X.slowPunch(k, 10)
+            X.xmasPunch(k, 10)
             return
         end
     end
@@ -3241,9 +3307,13 @@ local function slowPunchTarget(target, maxWait)
         end
     end)
     local punchDelay = S.RaidPunchDelay or 0.15
+    X._raidAtk = X._raidAtk or getgenv().xSern_newAttacker("raid", {
+        -- same behaviour the raid punch always had (All rotation + M1), but on raid-only settings
+        weapon = function() return F.RaidAttackWeapon or "All" end, m1 = function() return F.RaidWeapon or "Melee" end,
+        skills = function() return F.RaidUseSkills ~= false end, gap = function() return S.SkillGap or 0.6 end})
     local t1 = tick()
     while hum and hum.Health > 0 and (tick() - t1) < maxWait and not X.Killed do
-        pcall(function() getgenv().xSern_nativeAttack(hrp.Position) end)
+        pcall(X._raidAtk.hit, hrp.Position)
         task.wait(punchDelay)
     end
     lockConn:Disconnect()
@@ -4057,7 +4127,34 @@ do
     end
 end
 
-X.slowPunch = slowPunchTarget
+-- CHRISTMAS PUNCH: Christmas' own fight routine (was sharing the raid slow-punch). Own lock connection,
+-- own height (12 above, 3 offset), own attacker, own timeout; raid settings no longer affect it.
+X.xmasPunch = function(target, maxWait)
+    local hum = target and target:FindFirstChildOfClass("Humanoid"); local hrp = target and target:FindFirstChild("HumanoidRootPart")
+    if not hum or not hrp or hum.Health <= 0 then return false end
+    local offset = Vector3.new(0, 12, 3)
+    tween(hrp.Position + offset, S.TweenSpeed or 170)
+    local t0 = tick()
+    while dist(hrp) > 40 and tick() - t0 < 4 and F.AutoChristmas and hum.Health > 0 do task.wait(0.05) end
+    local _, r, h = getChar(); if not r or not h then return false end
+    X._xmasAtk = X._xmasAtk or getgenv().xSern_newAttacker("xmas", {
+        weapon = function() return F.RaidWeapon or "Melee" end, skills = function() return true end, gap = function() return 0.7 end})
+    h.PlatformStand = true
+    local lock = RunService.Heartbeat:Connect(function()
+        local _, r2 = getChar()
+        if r2 and hrp.Parent and hum.Health > 0 then
+            r2.CFrame = CFrame.new(hrp.Position + offset); r2.AssemblyLinearVelocity = Vector3.zero
+        end
+    end)
+    local t1 = tick()
+    while hum.Health > 0 and hrp.Parent and tick() - t1 < (maxWait or 8) and F.AutoChristmas and not X.Killed do
+        pcall(X._xmasAtk.hit, hrp.Position)
+        task.wait(0.08)
+    end
+    lock:Disconnect()
+    if h.Parent then h.PlatformStand = false end
+    return hum.Health <= 0
+end
 --==[ CHRISTMAS 2026 — verified NPC flows ]==--
 -- Secret Santa (DialoguesList/NPCs/SecretSanta.lua):
 --   Net RF/InteractChristmasNPC() -> (text, accepted, questIdx) | "CompletedAll";  RF/GetQuestsCompleted() -> 0..3
@@ -4105,7 +4202,7 @@ do
         end
         if X._xmasQuest == 1 then
             local elf = findEnemyContains("Elf")
-            if elf and elf:FindFirstChild("HumanoidRootPart") then X.slowPunch(elf, 8); return true end
+            if elf and elf:FindFirstChild("HumanoidRootPart") then X.xmasPunch(elf, 8); return true end
             dbg("xmas", "quest 1: no Elf enemy streamed in")
         elseif X._xmasQuest == 3 then
             -- ASSUMPTION: "holiday chests" = the Christmas gift boxes (break 3)
@@ -5067,7 +5164,7 @@ Tabs.Mastery:AddButton({Title="Refresh mob list (after changing sea)", Callback=
     masteryMobDD:SetValues(vals)
     Fluent:Notify({Title="Mastery", Content=(#vals - 1) .. " mobs found in " .. World.Current(), Duration=4})
 end})
-Tabs.Mastery:AddToggle("MasterySkills",{Title="Gun/Fruit: also use skills Z-F", Default=true}):OnChanged(function(v) F.MasterySkills=v end); F.MasterySkills=true
+Tabs.Mastery:AddToggle("MasterySkills",{Title="Gun/Fruit: also use skills Z-F", Default=false}):OnChanged(function(v) F.MasterySkills=v end); F.MasterySkills=false
 Tabs.Mastery:AddSlider("MasteryRangedHeight",{Title="Gun/Fruit hover height above mob", Default=18, Min=6, Max=60, Rounding=0}):OnChanged(function(v) S.MasteryRangedHeight=v end); S.MasteryRangedHeight=18
 Tabs.Mastery:AddDropdown("MasteryWeapon",{Title="Weapon to grind", Values={"Melee","Sword","Gun","Fruit"}, Default="Melee", Multi=false}):OnChanged(function(v) F.MasteryWeapon=v end); F.MasteryWeapon="Melee"
 Tabs.Mastery:AddToggle("AutoMastery",{Title="Auto Mastery Farm", Default=false}):OnChanged(function(v)
@@ -5116,7 +5213,8 @@ Tabs.Sea:AddToggle("SeaEvt_Shark",{Title="Sharks", Default=false}):OnChanged(fun
 Tabs.Sea:AddToggle("SeaEvt_Piranha",{Title="Piranhas", Default=false}):OnChanged(function(v) F.SeaEvt_Piranha=v end)
 Tabs.Sea:AddDropdown("SeaWeapon",{Title="Sea fight weapon (All = skills of all 4)", Values={"All","Melee","Blox Fruit","Sword","Gun"}, Default="All", Multi=false}):OnChanged(function(v) F.SeaWeapon=v end); F.SeaWeapon="All"
 Tabs.Sea:AddDropdown("SeaM1Weapon",{Title="M1 weapon in All mode", Values={"Melee","Sword"}, Default="Melee", Multi=false}):OnChanged(function(v) F.SeaM1Weapon=v end); F.SeaM1Weapon="Melee"
-Tabs.Sea:AddToggle("SeaUseSkills",{Title="Use skills Z/X/C/V/F at sea", Default=true}):OnChanged(function(v) F.SeaUseSkills=v end); F.SeaUseSkills=true
+Tabs.Sea:AddToggle("SeaUseSkills",{Title="Use skills Z/X/C/V/F at sea", Default=false}):OnChanged(function(v) F.SeaUseSkills=v end); F.SeaUseSkills=false
+Tabs.Sea:AddSlider("FishPunchDelay",{Title="Fish punch delay (ms) - sharks/piranhas/terrorshark", Default=50, Min=10, Max=300, Rounding=0}):OnChanged(function(v) S.FishPunchDelay=v/1000 end); S.FishPunchDelay=0.05
 Tabs.Sea:AddSlider("SeaHoverHeight",{Title="Hover height above sea target", Default=14, Min=4, Max=60, Rounding=0}):OnChanged(function(v) S.SeaHoverHeight=v end); S.SeaHoverHeight=14
 -- removed: PatrolRadius + BoatSitDelay sliders (auto now, sea level handles radius)
 Tabs.Sea:AddToggle("BoatHPReset",{Title="Reset boat if HP low", Default=false}):OnChanged(function(v) F.BoatHPReset=v end)
@@ -5210,7 +5308,7 @@ Tabs.Sea:AddButton({Title="Scan Sea Events", Callback=function()
     Fluent:Notify({Title="Sea", Content=table.concat(hits, " | "), Duration=6})
 end})
 Tabs.Sea:AddButton({Title="Buy Boat Now", Callback=function() buyBoat(F.BoatType or "Brig2") end})
-Tabs.Sea:AddToggle("AutoM1SeaBeast",{Title="Auto M1 Sea Beasts", Default=true}):OnChanged(function(v) F.AutoM1SeaBeast=v end); F.AutoM1SeaBeast=true
+Tabs.Sea:AddToggle("AutoM1SeaBeast",{Title="Auto M1 Sea Beasts", Default=false}):OnChanged(function(v) F.AutoM1SeaBeast=v end); F.AutoM1SeaBeast=false
 Tabs.Sea:AddButton({Title="Hunt Sea Beast Now (M1)", Callback=function()
     local sb = findAnySeaBeast() or findSeaBeastByTier(3) or findSeaBeastByTier(2) or findSeaBeastByTier(1)
     if sb then
@@ -5281,7 +5379,7 @@ Tabs.HighLevel:AddToggle("Levi_BribeSpy",{Title="Bribe The Spy until clue 5/5 (1
     X._leviClueStage = nil  -- recheck
 end)
 -- VERIFIED Prehistoric Island (PrehistoricIslandClient.lua dump) — needs participant attribute
-Tabs.HighLevel:AddToggle("Levi_UseHarpoon",{Title="Fire Harpoon during Leviathan fight", Default=true}):OnChanged(function(v) F.Levi_UseHarpoon=v end); F.Levi_UseHarpoon=true
+Tabs.HighLevel:AddToggle("Levi_UseHarpoon",{Title="Fire Harpoon during Leviathan fight", Default=false}):OnChanged(function(v) F.Levi_UseHarpoon=v end); F.Levi_UseHarpoon=false
 Tabs.HighLevel:AddButton({Title="Check DangerLevel + Location", Callback=function()
     local dl = getDangerLevel()
     local raw = getDangerRaw()
@@ -5335,10 +5433,12 @@ Tabs.Raids:AddToggle("Raid_Dark",{Title="Auto Raid", Default=false}):OnChanged(f
     if v then F.AutoFarmLevel=false F.AutoFarmMaterial=false F.AutoBoss=false F.AutoSeaEvent=false F.AutoChristmas=false F.CitizenFarm=false F.BartiloFarm=false end
 end)
 Tabs.Raids:AddDropdown("RaidWeapon",{Title="Raid Weapon (LOCKED)", Values={"Melee","Sword"}, Default="Melee", Multi=false}):OnChanged(function(v) F.RaidWeapon=v end); F.RaidWeapon="Melee"
-Tabs.Raids:AddSlider("RaidPunchDelay",{Title="Raid/Sea-Beast Punch Delay (ms)", Default=15, Min=1, Max=200, Rounding=0}):OnChanged(function(v) S.RaidPunchDelay=v/1000 end); S.RaidPunchDelay=0.015
+Tabs.Raids:AddDropdown("RaidAttackWeapon",{Title="Raid attack (All = skills of all 4)", Values={"All","Melee","Blox Fruit","Sword","Gun"}, Default="All", Multi=false}):OnChanged(function(v) F.RaidAttackWeapon=v end); F.RaidAttackWeapon="All"
+Tabs.Raids:AddToggle("RaidUseSkills",{Title="Raid: use skills Z/X/C/V/F", Default=false}):OnChanged(function(v) F.RaidUseSkills=v end); F.RaidUseSkills=false
+Tabs.Raids:AddSlider("RaidPunchDelay",{Title="Raid Punch Delay (ms)", Default=15, Min=1, Max=200, Rounding=0}):OnChanged(function(v) S.RaidPunchDelay=v/1000 end); S.RaidPunchDelay=0.015
 
 ----[ CHRISTMAS - all based on recon-found remotes ]----
-Tabs.Christmas:AddToggle("Xmas_SecretSanta",{Title="Secret Santa quests (elves + gift boxes auto, red trees manual)", Default=true}):OnChanged(function(v) F.Xmas_SecretSanta=v end); F.Xmas_SecretSanta=true
+Tabs.Christmas:AddToggle("Xmas_SecretSanta",{Title="Secret Santa quests (elves + gift boxes auto, red trees manual)", Default=false}):OnChanged(function(v) F.Xmas_SecretSanta=v end); F.Xmas_SecretSanta=false
 Tabs.Christmas:AddToggle("Xmas_Boss",{Title="Fight Krampus when he is up", Default=false}):OnChanged(function(v) F.Xmas_Boss=v end)
 Tabs.Christmas:AddToggle("Xmas_Gifts",{Title="Break Gift Boxes + beat thieves", Default=false}):OnChanged(function(v) F.Xmas_Gifts=v end)
 Tabs.Christmas:AddToggle("Xmas_SantaQuest",{Title="Santa Claus restock (10 Christmas Stockings)", Default=false}):OnChanged(function(v) F.Xmas_SantaQuest=v end)
