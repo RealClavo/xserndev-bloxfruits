@@ -1934,10 +1934,101 @@ local function hookInputModule()
                     end
                     local escaping = X._escapePoint ~= nil and (X._escapeUntil or 0) > tick() and effTargetVec == X._escapePoint
                     local inTiki = effTargetVec ~= BoatHack.sailTarget and not escaping  -- following recorded sluice path
-                    local obstAng, nearBlock = 0, false
-                    if not inTiki then obstAng, nearBlock = obstScan() end
-                    -- combine: obstacle deflection overrides baseline if blocked
-                    local bestAng = nearBlock and obstAng or baseAngErr
+                    -- 360° PATH SCAN (v6.6): rays all around the boat (24 headings x hull width x 2 heights), cached 0.15 s.
+                    -- Every tick the boat picks the open heading closest to the target, with a margin from rock edges
+                    -- and a small preference for its current/previous heading so it doesn't flip-flop. Blocked
+                    -- headings are never chosen while any open one exists; in a dead end it backs off.
+                    local function pathScan()
+                        local P = BoatHack._path or {at = 0, clear = {}, n = 24}
+                        BoatHack._path = P
+                        local N = P.n
+                        local spd = 0
+                        pcall(function() local v = engine.AssemblyLinearVelocity; spd = Vector3.new(v.X, 0, v.Z).Magnitude end)
+                        local LEN = 700
+                        if tick() - P.at > 0.15 then
+                            P.at = tick()
+                            local map = workspace:FindFirstChild("Map")
+                            local rp = RaycastParams.new()
+                            rp.FilterType = Enum.RaycastFilterType.Include
+                            rp.FilterDescendantsInstances = map and {workspace.Terrain, map} or {workspace.Terrain}
+                            rp.IgnoreWater = true
+                            local wb = map and map:FindFirstChild("WaterBase-Plane")
+                            local waterY = wb and (wb.Position.Y + wb.Size.Y / 2) or X.seaY()
+                            local scenery = map and map:FindFirstChild("SeaScenery")
+                            local hw = 20
+                            pcall(function() local e = b:GetExtentsSize(); hw = math.clamp(math.min(e.X, e.Z) / 2 + 6, 12, 40) end)
+                            for i = 1, N do
+                                local a = (i - 1) / N * math.pi * 2
+                                local dir = Vector3.new(math.cos(a), 0, math.sin(a))
+                                local perp = Vector3.new(-dir.Z, 0, dir.X)
+                                local best = LEN
+                                for _, off in ipairs({-hw, 0, hw}) do
+                                    for _, hgt in ipairs({1.5, 8}) do
+                                        local o = Vector3.new(cur.X, waterY + hgt, cur.Z) + perp * off
+                                        local h = workspace:Raycast(o, dir * LEN, rp)
+                                        if h and h.Instance and h.Normal.Y < 0.8 and h.Position.Y > waterY + 0.5 then
+                                            local inst = h.Instance
+                                            local nm = inst.Name:lower()
+                                            local ok = not (nm:find("water") or nm:find("ocean") or nm:find("collider") or nm:find("zone"))
+                                            if ok and inst:IsA("BasePart") then
+                                                local isScen = scenery and inst:IsDescendantOf(scenery)
+                                                if inst.Transparency >= 0.9 or (not inst.CanCollide and not isScen) then ok = false end
+                                            end
+                                            if ok then best = math.min(best, (h.Position - o).Magnitude) end
+                                        end
+                                    end
+                                end
+                                P.clear[i] = best
+                            end
+                        end
+                        local function idxOf(v) local a = math.atan2(v.Z, v.X); if a < 0 then a += math.pi * 2 end; return math.floor(a / (math.pi * 2) * N + 0.5) % N + 1 end
+                        local function dirOf(i) local a = (i - 1) / N * math.pi * 2; return Vector3.new(math.cos(a), 0, math.sin(a)) end
+                        local function angBetween(u, v) return math.acos(math.clamp(u:Dot(v), -1, 1)) end
+                        local function safeClear(i)  -- margin: a heading is only as open as its neighbours
+                            local l = P.clear[(i - 2) % N + 1] or LEN; local r = P.clear[i % N + 1] or LEN
+                            return math.min(P.clear[i] or LEN, (l + (P.clear[i] or LEN)) / 2, (r + (P.clear[i] or LEN)) / 2)
+                        end
+                        local flat = Vector3.new(look.X, 0, look.Z); flat = flat.Magnitude > 0.01 and flat.Unit or Vector3.new(0, 0, -1)
+                        local want = toTgtUnit
+                        local need = math.clamp(spd * 4, 140, 450)  -- clearance needed to keep going at this speed
+                        local prev = P.prevDir or flat
+                        local bestI, bestScore, openCount = nil, nil, 0
+                        for i = 1, N do
+                            local c = safeClear(i)
+                            if c >= need then
+                                openCount += 1
+                                local d = dirOf(i)
+                                local score = angBetween(d, want) * 1.0 + angBetween(d, flat) * 0.35 + angBetween(d, prev) * 0.25 - (c / LEN) * 0.25
+                                if not bestScore or score < bestScore then bestI, bestScore = i, score end
+                            end
+                        end
+                        local front = safeClear(idxOf(flat))
+                        local thr = 127
+                        if not bestI then
+                            -- dead end: take the MOST open heading and back off if the bow is boxed in
+                            local bc
+                            for i = 1, N do local c = safeClear(i); if not bc or c > bc then bc, bestI = c, i end end
+                            thr = front < 60 and -80 or 50
+                        end
+                        local chosen = dirOf(bestI)
+                        P.prevDir = chosen
+                        local cross = flat.X * chosen.Z - flat.Z * chosen.X
+                        local ang = math.atan2(cross, flat:Dot(chosen))
+                        if thr > 0 then
+                            if front < 35 then thr = -80                      -- bow against a rock: back straight off
+                            elseif math.abs(ang) > math.rad(100) then thr = 45 -- tight turn: slow so it can pivot
+                            elseif front < need * 0.6 then thr = 80 end
+                        end
+                        if (X._pathLog or 0) + 2 < tick() then
+                            X._pathLog = tick()
+                            dbg("sail", string.format("PATH open %d/%d front=%.0f need=%.0f -> turn %.0f° thr=%d", openCount, N, front, need, math.deg(ang), thr), true)
+                        end
+                        BoatHack._ahead, BoatHack._block = front, need
+                        return ang, thr
+                    end
+                    local obstAng, pathThr = 0, nil
+                    if not inTiki then obstAng, pathThr = pathScan() end
+                    local bestAng = inTiki and baseAngErr or obstAng
                     local to = toTgt
                     if to.Magnitude > 100 then
                         -- PROPER RAYCAST FAN: steer naar bestAng van fanScan (al berekend)
@@ -1950,10 +2041,10 @@ local function hookInputModule()
                         local cross = look.X * toEffUnit.Z - look.Z * toEffUnit.X
                         local dot = look.X * toEffUnit.X + look.Z * toEffUnit.Z
                         local angleErr = math.atan2(cross, dot)
-                        if nearBlock then
-                            -- brake harder the closer the rock: 60% of look-ahead -> half throttle, 30% -> reverse
-                            local r = (BoatHack._ahead or 0) / math.max(BoatHack._block or 1, 1)
-                            throttle = (r < 0.3 and -60) or (r < 0.6 and 40) or 90
+                        if pathThr then
+                            throttle = pathThr
+                            -- reversing off a rock: straight back (no rudder), the scan turns us once there is room
+                            if throttle < 0 then steer = 0 end
                         end
                     else
                         throttle = 60
