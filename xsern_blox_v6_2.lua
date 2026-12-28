@@ -368,7 +368,7 @@ local function tween(target, speedCap, high)
     local pos = target + Vector3.new(0, high or 0, 0)
     -- sea modes: never tween to a point under the surface (diving fish, sea beasts below water)
     if (F.AutoSeaEvent or F.AutoLeviathanOnly or F.AutoFrozenDim or F.AutoRetrieveHeart) and X.seaY then
-        local floor = X.seaY() + (S.SeaHoverHeight or 14)
+        local floor = X.seaY() + (S.SeaHoverHeight or 40)
         if pos.Y < floor then pos = Vector3.new(pos.X, floor, pos.Z) end
     end
     local rot = r.CFrame - r.Position
@@ -914,7 +914,7 @@ X.seaY = function()
 end
 -- clamp a sea-fight position so the player never goes under water (Terrorshark/sharks dive)
 X.aboveWater = function(pos)
-    local minY = X.seaY() + (S.SeaHoverHeight or 14)
+    local minY = X.seaY() + (S.SeaHoverHeight or 40)
     return Vector3.new(pos.X, math.max(pos.Y, minY), pos.Z)
 end
 -- SEA FLOOR GUARD: every frame while a sea mode runs and you are NOT seated in a boat, the player can never be
@@ -933,7 +933,7 @@ do
             pcall(function() h.Sit = false end)
         end
         local sy = X.seaY()
-        local hoverY = sy + (S.SeaHoverHeight or 14)
+        local hoverY = sy + (S.SeaHoverHeight or 40)
         -- hold the fight hover point (fresh within 0.6 s)
         if X._seaHover and tick() - (X._seaHoverAt or 0) < 0.6 then
             r.CFrame = CFrame.new(X._seaHover) * (r.CFrame - r.Position)
@@ -1217,7 +1217,7 @@ local function seaBeastM1(sb)
     -- lock position above beast
     local _, r = getChar()
     if not r then return false end
-    local offset = Vector3.new(0, S.SeaHoverHeight or 14, 6)
+    local offset = Vector3.new(0, S.SeaHoverHeight or 40, 6)
     local lock = RunService.Heartbeat:Connect(function()
         local _, r2, h2 = getChar()
         if r2 and sb and sb.Parent and root.Parent then
@@ -2363,7 +2363,7 @@ X.fishPunch = function(target)
     if not hum or not tr or hum.Health <= 0 then return end
     -- hover Y is anchored to the SEA SURFACE, never to the fish: piranhas chase the player upward, and a
     -- fish-relative hover made both climb together (log: depth 16 -> 309 -> 620 -> 1274)
-    local function hoverPos() return Vector3.new(tr.Position.X, X.seaY() + (S.SeaHoverHeight or 14), tr.Position.Z) end
+    local function hoverPos() return Vector3.new(tr.Position.X, X.seaY() + (S.SeaHoverHeight or 40), tr.Position.Z) end
     local _, r, h = getChar(); if not r or not h then return end
     local flat = (Vector3.new(r.Position.X, 0, r.Position.Z) - Vector3.new(tr.Position.X, 0, tr.Position.Z)).Magnitude
     if flat > 40 then X._seaHover = nil; tween(hoverPos(), S.TweenSpeed or 170); task.wait(0.1); return end
@@ -2384,9 +2384,9 @@ X.fishPunch = function(target)
     local t0 = tick()
     while hum.Health > 0 and tr.Parent and tick() - t0 < 30 and F.AutoSeaEvent and not X.Killed do
         -- a fish that left the water (chasing us up) is out of reach of the sea fight: drop it
-        if tr.Position.Y > X.seaY() + (S.SeaHoverHeight or 14) + 60 then dbg("sea", "fish left the water, skipping " .. target.Name, true); break end
+        if tr.Position.Y > X.seaY() + (S.SeaHoverHeight or 40) + 60 then dbg("sea", "fish left the water, skipping " .. target.Name, true); break end
         pcall(X._fishAtk.hit, tr.Position)
-        task.wait(S.FishPunchDelay or 0.05)
+        task.wait(S.FishPunchDelay or 0.025)
     end
     lock:Disconnect()
     if h.Parent then h.PlatformStand = false end
@@ -2400,7 +2400,7 @@ X.crewPunch = function(target)
     local hum = target:FindFirstChildOfClass("Humanoid"); local tr = target:FindFirstChild("HumanoidRootPart")
     if not hum or not tr or hum.Health <= 0 then return end
     local function hoverPos()
-        local p = tr.Position + Vector3.new(0, S.CrewHoverHeight or 10, 0)
+        local p = tr.Position + Vector3.new(0, S.CrewHoverHeight or 15, 0)
         local floor = X.seaY() + 4
         local ceil = X.seaY() + 120  -- decks are never higher; stops any chase-climb loop
         return Vector3.new(p.X, math.clamp(p.Y, floor, ceil), p.Z)
@@ -2424,7 +2424,7 @@ X.crewPunch = function(target)
     local t0 = tick()
     while hum.Health > 0 and tr.Parent and tick() - t0 < 20 and F.AutoSeaEvent and not X.Killed do
         pcall(X._crewAtk.hit, tr.Position)
-        task.wait(S.CrewPunchDelay or 0.05)
+        task.wait(S.CrewPunchDelay or 0.025)
     end
     lock:Disconnect()
     if h.Parent then h.PlatformStand = false end
@@ -5319,10 +5319,10 @@ Tabs.Sea:AddToggle("SeaEvt_Piranha",{Title="Piranhas", Default=false}):OnChanged
 Tabs.Sea:AddDropdown("SeaWeapon",{Title="Sea fight weapon (All = skills of all 4)", Values={"All","Melee","Blox Fruit","Sword","Gun"}, Default="All", Multi=false}):OnChanged(function(v) F.SeaWeapon=v end); F.SeaWeapon="All"
 Tabs.Sea:AddDropdown("SeaM1Weapon",{Title="M1 weapon in All mode", Values={"Melee","Sword"}, Default="Melee", Multi=false}):OnChanged(function(v) F.SeaM1Weapon=v end); F.SeaM1Weapon="Melee"
 Tabs.Sea:AddToggle("SeaUseSkills",{Title="Use skills Z/X/C/V/F at sea", Default=false}):OnChanged(function(v) F.SeaUseSkills=v end); F.SeaUseSkills=false
-Tabs.Sea:AddSlider("CrewHoverHeight",{Title="Ship crew: hover height above crew", Default=10, Min=3, Max=40, Rounding=0}):OnChanged(function(v) S.CrewHoverHeight=v end); S.CrewHoverHeight=10
-Tabs.Sea:AddSlider("CrewPunchDelay",{Title="Ship crew punch delay (ms)", Default=50, Min=10, Max=300, Rounding=0}):OnChanged(function(v) S.CrewPunchDelay=v/1000 end); S.CrewPunchDelay=0.05
-Tabs.Sea:AddSlider("FishPunchDelay",{Title="Fish punch delay (ms) - sharks/piranhas/terrorshark", Default=50, Min=10, Max=300, Rounding=0}):OnChanged(function(v) S.FishPunchDelay=v/1000 end); S.FishPunchDelay=0.05
-Tabs.Sea:AddSlider("SeaHoverHeight",{Title="Hover height above sea target", Default=14, Min=4, Max=60, Rounding=0}):OnChanged(function(v) S.SeaHoverHeight=v end); S.SeaHoverHeight=14
+Tabs.Sea:AddSlider("CrewHoverHeight",{Title="Ship crew: hover height above crew", Default=15, Min=3, Max=40, Rounding=0}):OnChanged(function(v) S.CrewHoverHeight=v end); S.CrewHoverHeight=15
+Tabs.Sea:AddSlider("CrewPunchDelay",{Title="Ship crew punch delay (ms)", Default=25, Min=10, Max=300, Rounding=0}):OnChanged(function(v) S.CrewPunchDelay=v/1000 end); S.CrewPunchDelay=0.025
+Tabs.Sea:AddSlider("FishPunchDelay",{Title="Fish punch delay (ms) - sharks/piranhas/terrorshark", Default=25, Min=10, Max=300, Rounding=0}):OnChanged(function(v) S.FishPunchDelay=v/1000 end); S.FishPunchDelay=0.025
+Tabs.Sea:AddSlider("SeaHoverHeight",{Title="Hover height above sea target", Default=40, Min=4, Max=60, Rounding=0}):OnChanged(function(v) S.SeaHoverHeight=v end); S.SeaHoverHeight=40
 -- removed: PatrolRadius + BoatSitDelay sliders (auto now, sea level handles radius)
 Tabs.Sea:AddToggle("BoatHPReset",{Title="Reset boat if HP low", Default=false}):OnChanged(function(v) F.BoatHPReset=v end)
 Tabs.Sea:AddSlider("BoatHPThreshold",{Title="Boat HP Reset Threshold %", Default=25, Min=5, Max=75, Rounding=0}):OnChanged(function(v) F.BoatHPThreshold=v end); F.BoatHPThreshold=25
