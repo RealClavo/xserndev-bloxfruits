@@ -437,6 +437,14 @@ local function registerHit(targets, head)
         end)
     end
 end
+-- target-only hit (the Combat > Slow Punch damage path): sends the hit for THIS model's parts, so it lands
+-- while we hover above it. Exposed for the sea punches, which each call it with their own target.
+X.hitModel = function(model)
+    local parts = {}
+    for _, b in model:GetChildren() do if b:IsA("BasePart") then parts[#parts + 1] = {model, b} end end
+    if #parts == 0 then return end
+    registerHit(parts, model:FindFirstChild("Head") or parts[1][2])
+end
 -- v6.5 NATIVE ATTACK (U31 CombatController.lua: RegisterAttack:FireServer(animLen, comboIdx) followed by a
 -- Validator2 PRNG token and the hit). We don't forge that chain: we aim the camera and send a real M1 click /
 -- skill key so the game's own combat code produces every packet itself.
@@ -536,7 +544,7 @@ getgenv().xSern_newAttacker = function(name, cfg)
             if R.n % 2 == 0 or not useSkills then
                 local m1w = cfg.m1 and cfg.m1() or "Melee"
                 if hasTip(m1w) then equipByTooltip(m1w) end
-                nativeM1(pos)
+                if not cfg.noM1 then nativeM1(pos) end
                 return
             end
             for _ = 1, #RotWeapons do
@@ -545,12 +553,12 @@ getgenv().xSern_newAttacker = function(name, cfg)
                 R.k = #SkillKeys
             end
             local w = RotWeapons[R.w]
-            if not hasTip(w) then nativeM1(pos); return end
+            if not hasTip(w) then if not cfg.noM1 then nativeM1(pos) end; return end
             equipByTooltip(w); R.k += 1; aimAt(pos); press(SkillKeys[R.k])
             return
         end
         if wsel then equipByTooltip(wsel) end
-        nativeM1(pos)
+        if not cfg.noM1 then nativeM1(pos) end
         local gap = cfg.gap and cfg.gap() or 0.6
         if useSkills and A.skillAt + gap < tick() then
             A.skillAt = tick()
@@ -2369,23 +2377,27 @@ X.fishPunch = function(target)
     if flat > 40 then X._seaHover = nil; tween(hoverPos(), S.TweenSpeed or 170); task.wait(0.1); return end
     stopTween()
     pcall(sethiddenproperty, LP, "SimulationRadius", math.huge)
-    X._fishAtk = X._fishAtk or getgenv().xSern_newAttacker("sea_fish", {
+    -- damage = target-only hit (works from above, like Combat > Slow Punch); the attacker only adds skill keys
+    X._fishAtk = X._fishAtk or getgenv().xSern_newAttacker("sea_fish", {noM1 = true,
         weapon = function() return F.SeaWeapon or "All" end, m1 = function() return F.SeaM1Weapon or "Melee" end,
         skills = function() return F.SeaUseSkills ~= false end, gap = function() return S.SkillGap or 0.6 end})
+    local hitWeapon = (F.SeaWeapon == nil or F.SeaWeapon == "All") and (F.SeaM1Weapon or "Melee") or F.SeaWeapon
     h.PlatformStand = true
     local lock = RunService.Heartbeat:Connect(function()
         local _, r2 = getChar()
         if r2 and tr.Parent and hum.Health > 0 then
             local hp = hoverPos()
             X._seaHover = hp; X._seaHoverAt = tick(); X._seaFightAt = tick()
-            r2.CFrame = CFrame.new(hp); r2.AssemblyLinearVelocity = Vector3.zero; r2.AssemblyAngularVelocity = Vector3.zero
+            r2.CFrame = CFrame.lookAt(hp, tr.Position); r2.AssemblyLinearVelocity = Vector3.zero; r2.AssemblyAngularVelocity = Vector3.zero
         end
     end)
     local t0 = tick()
     while hum.Health > 0 and tr.Parent and tick() - t0 < 30 and F.AutoSeaEvent and not X.Killed do
         -- a fish that left the water (chasing us up) is out of reach of the sea fight: drop it
         if tr.Position.Y > X.seaY() + (S.SeaHoverHeight or 40) + 60 then dbg("sea", "fish left the water, skipping " .. target.Name, true); break end
-        pcall(X._fishAtk.hit, tr.Position)
+        equipByTooltip(hitWeapon)
+        pcall(X.hitModel, target)
+        if F.SeaUseSkills ~= false then pcall(X._fishAtk.hit, tr.Position) end
         task.wait(S.FishPunchDelay or 0.025)
     end
     lock:Disconnect()
@@ -2409,21 +2421,25 @@ X.crewPunch = function(target)
     if (r.Position - tr.Position).Magnitude > 60 then X._seaHover = nil; tween(hoverPos(), S.TweenSpeed or 170); task.wait(0.1); return end
     stopTween()
     pcall(sethiddenproperty, LP, "SimulationRadius", math.huge)
-    X._crewAtk = X._crewAtk or getgenv().xSern_newAttacker("sea_crew", {
+    -- damage = target-only hit (works from above, like Combat > Slow Punch); the attacker only adds skill keys
+    X._crewAtk = X._crewAtk or getgenv().xSern_newAttacker("sea_crew", {noM1 = true,
         weapon = function() return F.SeaWeapon or "All" end, m1 = function() return F.SeaM1Weapon or "Melee" end,
         skills = function() return F.SeaUseSkills ~= false end, gap = function() return S.SkillGap or 0.6 end})
+    local hitWeapon = (F.SeaWeapon == nil or F.SeaWeapon == "All") and (F.SeaM1Weapon or "Melee") or F.SeaWeapon
     h.PlatformStand = true
     local lock = RunService.Heartbeat:Connect(function()
         local _, r2 = getChar()
         if r2 and tr.Parent and hum.Health > 0 then
             local hp = hoverPos()
             X._seaHover = hp; X._seaHoverAt = tick(); X._seaFightAt = tick()
-            r2.CFrame = CFrame.new(hp); r2.AssemblyLinearVelocity = Vector3.zero
+            r2.CFrame = CFrame.lookAt(hp, tr.Position); r2.AssemblyLinearVelocity = Vector3.zero
         end
     end)
     local t0 = tick()
     while hum.Health > 0 and tr.Parent and tick() - t0 < 20 and F.AutoSeaEvent and not X.Killed do
-        pcall(X._crewAtk.hit, tr.Position)
+        equipByTooltip(hitWeapon)
+        pcall(X.hitModel, target)
+        if F.SeaUseSkills ~= false then pcall(X._crewAtk.hit, tr.Position) end
         task.wait(S.CrewPunchDelay or 0.025)
     end
     lock:Disconnect()
