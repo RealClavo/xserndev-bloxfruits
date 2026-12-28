@@ -4404,7 +4404,7 @@ local Fluent = (function()
         Lib._toasts = new("Frame", {BackgroundTransparency = 1, AnchorPoint = Vector2.new(1, 1), Position = UDim2.new(1, -16, 1, -16),
             Size = UDim2.new(0, 260, 0, 400), Parent = gui}, {new("UIListLayout", {Padding = UDim.new(0, 8), VerticalAlignment = Enum.VerticalAlignment.Bottom})})
 
-        local main = new("Frame", {Name = "Main", BackgroundColor3 = C.bg, BorderSizePixel = 0, AnchorPoint = Vector2.new(0.5, 0.5),
+        local main = new("CanvasGroup", {Name = "Main", GroupTransparency = 0, BackgroundColor3 = C.bg, BorderSizePixel = 0, AnchorPoint = Vector2.new(0.5, 0.5),
             Position = UDim2.new(0.5, 0, 0.5, 0), Size = UDim2.fromOffset(660, 480), Parent = gui})
         stroke(main)
         new("Frame", {BackgroundColor3 = C.accent, BorderSizePixel = 0, Size = UDim2.new(1, 0, 0, 2), Parent = main})
@@ -4444,21 +4444,18 @@ local Fluent = (function()
         local xicon = new("Frame", {BackgroundTransparency = 1, AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(0.5, 0, 0.5, -1), Size = UDim2.fromOffset(10, 10), ZIndex = 101, Parent = xtab})
         local xsegs = drawX(xicon, 10, C.accent, 102)
         local Window = {Tabs = {}, _gui = gui}
-        local scale = new("UIScale", {Scale = 1, Parent = main})
-        local shade = new("Frame", {BackgroundColor3 = C.bg, BackgroundTransparency = 1, BorderSizePixel = 0, Size = UDim2.new(1, 0, 1, 0), ZIndex = 90, Parent = main})
+        -- pure fade: the whole window is a CanvasGroup, so one GroupTransparency tween fades everything together
         local animTok = 0
+        local FADE = 0.16
         local function setVisible(v)
             animTok += 1
             local tok = animTok
             if v then
                 main.Visible = true
-                scale.Scale = 0.94; shade.BackgroundTransparency = 0
-                tw(scale, 0.25, {Scale = 1}, Enum.EasingStyle.Back)
-                tw(shade, 0.2, {BackgroundTransparency = 1})
+                tw(main, FADE, {GroupTransparency = 0}, Enum.EasingStyle.Sine)
             else
-                tw(scale, 0.18, {Scale = 0.94})
-                tw(shade, 0.18, {BackgroundTransparency = 0})
-                task.delay(0.18, function() if animTok == tok then main.Visible = false end end)
+                tw(main, FADE, {GroupTransparency = 1}, Enum.EasingStyle.Sine)
+                task.delay(FADE, function() if animTok == tok then main.Visible = false end end)
             end
             xline.Visible = not v
             for _, sg in xsegs do tw(sg, 0.2, {BackgroundColor3 = v and C.muted or C.accent}) end
