@@ -6018,19 +6018,54 @@ for _, tab in pairs(Tabs) do
     end
 end
 ----[ MAIN ]----
--- AUTO OBSERVATION / AUTO V3 / AUTO V4 - three separate features, each in its own thread (v6.8 rewrite).
--- Old version ran all three in one loop and asked the game's IsObservationActive BindableFunction for the Ken state:
--- that call never returns once its handler is gone (respawn), which froze the loop -> none of the three did anything.
+-- MAIN AUTOMATIONS (v6.9): Auto Observation, Auto Haki, Auto V3, Auto V4 - four separate features.
+-- FEATURE RUNNER: one clean supervisor thread starts every feature step in a FRESH thread. Reason (log 21:10): a thread
+-- that called into game code (the Observation module) lost the executor's capabilities ("lacking capability Plugin");
+-- after that even logging failed and the feature was dead for good. Now a bad step only loses its own throw-away thread,
+-- errors are logged by the supervisor, and a step that hangs > 10 s is abandoned.
 -- VERIFIED from the dump:
---  * Observation.lua: E toggles Global.OM and fires Remotes.CommE("Ken", active); needs the "Ken" tag on the
---    character, blocked while a "KenDisabled" child exists; Remotes.DisableKen fires when it breaks.
+--  * Observation.lua: E toggles observation (0.4 s debounce in the handler) and fires Remotes.CommE("Ken", active); needs
+--    the "Ken" tag on the character, blocked while a "KenDisabled" child exists; Remotes.DisableKen fires when it breaks.
+--  * Aura.lua: J = Remotes.CommF_:InvokeServer("Buso") when the character has the "Buso" tag; on = "HasBuso" child.
 --  * RaceAbility.lua: T fires Remotes.CommE("ActivateAbility") when a race ability tool is in backpack/character.
 --  * RaceV4Button.lua: transform needs the "Awakening" tool, Character.RaceEnergy.Value >= 1 and
---    Character.RaceTransformed.Value == false; the mobile button fires Events.ActivateRaceV4. The PC Y handler lives
---    in the Awakening tool (not in the dump) -> we try the event, then the Y key, then using the tool, and verify.
+--    Character.RaceTransformed.Value == false; the mobile button fires Events.ActivateRaceV4.
+X.features = {}
+X.addFeature = function(name, interval, step)
+    X.features[name] = {interval = interval, step = step, next = 0, busy = false, startedAt = 0}
+end
+trackThread(task.spawn(function()
+    while not X.Killed do
+        task.wait(0.1)
+        for name, f in X.features do
+            if f.busy and tick() - f.startedAt > 10 then
+                f.busy = false
+                dbg("main", name .. ": step hung for 10 s - started a fresh one", true)
+            end
+            if not f.busy and tick() >= f.next then
+                f.busy, f.next, f.startedAt = true, tick() + f.interval, tick()
+                task.spawn(function()
+                    local ok, err = pcall(f.step)
+                    if not ok then f.err = tostring(err) end
+                    f.busy = false
+                end)
+            end
+            if f.err then
+                local e = f.err
+                f.err = nil
+                if e ~= f.lastErr or tick() - (f.errAt or 0) > 10 then
+                    f.lastErr, f.errAt = e, tick()
+                    dbg("main", name .. " error (fresh thread next tick): " .. e, true)
+                end
+            end
+        end
+    end
+end))
 X.pressKey = function(key)
     if UIS:GetFocusedTextBox() then return false end  -- never type into chat
-    pcall(function() VIM:SendKeyEvent(true, key, false, game); task.wait(0.06); VIM:SendKeyEvent(false, key, false, game) end)
+    VIM:SendKeyEvent(true, key, false, game)
+    task.wait(0.06)
+    VIM:SendKeyEvent(false, key, false, game)
     return true
 end
 X.alive = function()
@@ -6038,91 +6073,110 @@ X.alive = function()
     local h = c and c:FindFirstChildOfClass("Humanoid")
     return c, h and h.Health > 0 and h or nil
 end
-do  -- AUTO OBSERVATION
-    local blockedUntil, nextTry, logNoKen = 0, 0, 0
-    pcall(function() trackConn(RS.Remotes:WaitForChild("DisableKen", 5).OnClientEvent:Connect(function() blockedUntil = tick() + 6 end)) end)
-    -- Ken state without ever blocking: the BindableFunction call runs in its own thread with a 0.5 s timeout
+do  -- AUTO OBSERVATION (E)
+    local K = {blockedUntil = 0, offSince = nil, pressedAt = 0, fails = 0, logAt = 0}
+    pcall(function() trackConn(RS.Remotes:WaitForChild("DisableKen", 5).OnClientEvent:Connect(function() K.blockedUntil = tick() + 6 end)) end)
+    -- state without ever blocking or touching game code in this thread: the game call runs in a throw-away thread
     local function kenActive()
-        local res, done = nil, false
+        -- two independent throw-away threads: the game's own state query (can hang after a respawn) and a plain read
+        -- of the observation manager's flag; the query wins when it answers within 0.5 s
+        local box = {}
         task.spawn(function()
             local ok, v = pcall(function() return RS.Events.IsObservationActive:Invoke() end)
-            if ok then res = v end
-            done = true
+            if ok and v ~= nil then box.inv = v end
+        end)
+        task.spawn(function()
+            local ok, v = pcall(function() local om = require(RS.Global).OM; return om and om.active end)
+            if ok and v ~= nil then box.om = v end
         end)
         local t = tick()
-        while not done and tick() - t < 0.5 do task.wait() end
-        if res ~= nil then return res end
-        local ok, v = pcall(function() local om = require(RS.Global).OM; return om and om.active end)
-        if ok and v ~= nil then return v end
-        return nil
+        while box.inv == nil and tick() - t < 0.5 do task.wait() end
+        if box.inv ~= nil then return box.inv end
+        return box.om
     end
-    trackThread(task.spawn(function()
-        while not X.Killed do
-            task.wait(0.5)
-            local ok, err = pcall(function()
-                if not F.AutoObservation or F.MasterToggle == false then return end
-                local c, h = X.alive()
-                if not h or tick() < blockedUntil or tick() < nextTry then return end
-                if not c:HasTag("Ken") then
-                    if tick() > logNoKen then logNoKen = tick() + 30; dbg("main", "AUTO OBSERVATION: this character has no observation haki (no Ken tag)", true) end
-                    return
-                end
-                if c:FindFirstChild("KenDisabled") then return end
-                local active = kenActive()
-                if active == true then return end
-                nextTry = tick() + 2
-                X.pressKey(Enum.KeyCode.E)  -- the game's own E handler: OM on + remote + HUD button
-                task.wait(0.7)
-                local now = kenActive()
-                if now == true then
-                    dbg("main", "AUTO OBSERVATION: on (E key)", true)
-                else
-                    -- fallback: the same thing the E handler does, done directly
-                    pcall(function() local om = require(RS.Global).OM; if om and not om.active then om.radius = 0; om:setActive(true) end end)
-                    pcall(function() CommE:FireServer("Ken", true) end)
-                    dbg("main", "AUTO OBSERVATION: E key did not turn it on (state " .. tostring(now) .. ") -> direct OM + CommE(Ken, true)", true)
-                end
-            end)
-            if not ok then dbg("main", "AUTO OBSERVATION error: " .. tostring(err), true) end
+    X.addFeature("AutoObservation", 0.4, function()
+        if not F.AutoObservation or F.MasterToggle == false then K.offSince = nil return end
+        local c, h = X.alive()
+        if not h then K.offSince = nil return end
+        if tick() < K.blockedUntil or c:FindFirstChild("KenDisabled") then return end
+        if not c:HasTag("Ken") then
+            if tick() > K.logAt then K.logAt = tick() + 30; dbg("main", "AUTO OBSERVATION: this character has no observation haki (no Ken tag)", true) end
+            return
         end
-    end))
+        local active = kenActive()
+        if active == nil then
+            if tick() > K.logAt then K.logAt = tick() + 30; dbg("main", "AUTO OBSERVATION: state unknown right now - not pressing E (it is a toggle)", true) end
+            return
+        end
+        if active then K.offSince = nil return end
+        -- off: wait until it has been off for 1 s (your own E presses and the game's 0.4 s debounce settle first)
+        K.offSince = K.offSince or tick()
+        if tick() - K.offSince < 1 or tick() - K.pressedAt < 2 then return end
+        K.pressedAt = tick()
+        X.pressKey(Enum.KeyCode.E)
+        task.wait(1)
+        if kenActive() == true then
+            K.offSince, K.fails = nil, 0
+            dbg("main", "AUTO OBSERVATION: on (E key)", true)
+        else
+            K.fails += 1
+            dbg("main", "AUTO OBSERVATION: E key did not turn it on (try " .. K.fails .. ") - retrying in 2 s", true)
+        end
+    end)
 end
-do  -- AUTO V3 (race ability, only while fighting)
-    local RaceAbilityTools = {"Last Resort", "Agility", "Water Body", "Heavenly Blood", "Heightened Senses", "Energy Core", "Primordial Reign"}
-    local nextUse, logNoTool = 0, 0
-    trackThread(task.spawn(function()
-        while not X.Killed do
-            task.wait(0.4)
-            local ok, err = pcall(function()
-                if not F.AutoRaceV3 or F.MasterToggle == false then return end
-                local c, h = X.alive()
-                if not h or tick() < nextUse then return end
-                local fighting = tick() - math.max(X._combatAt or 0, X._seaFightAt or 0, X._hitAt or 0) < 4
-                if not fighting then return end
-                local bp = LP:FindFirstChildOfClass("Backpack")
-                local tool
-                for _, n in RaceAbilityTools do
-                    if (bp and bp:FindFirstChild(n)) or c:FindFirstChild(n) then tool = n break end
-                end
-                if not tool then
-                    if tick() > logNoTool then logNoTool = tick() + 30; dbg("main", "AUTO V3: no race ability tool (V3 not unlocked?)", true) end
-                    return
-                end
-                nextUse = tick() + 6  -- real cooldown unknown: the server ignores early presses
-                if X.pressKey(Enum.KeyCode.T) then
-                    dbg("main", "AUTO V3: T pressed (" .. tool .. ")", true)
-                else
-                    pcall(function() CommE:FireServer("ActivateAbility") end)
-                    dbg("main", "AUTO V3: chat focused -> CommE(ActivateAbility) (" .. tool .. ")", true)
-                end
-            end)
-            if not ok then dbg("main", "AUTO V3 error: " .. tostring(err), true) end
+do  -- AUTO HAKI (J, armament / body haki)
+    local B = {offSince = nil, at = 0, logAt = 0}
+    X.addFeature("AutoBuso", 0.4, function()
+        if not F.AutoBuso or F.MasterToggle == false then B.offSince = nil return end
+        local c, h = X.alive()
+        if not h then B.offSince = nil return end
+        if not c:HasTag("Buso") then
+            if tick() > B.logAt then B.logAt = tick() + 30; dbg("main", "AUTO HAKI: this character has no armament haki (no Buso tag)", true) end
+            return
         end
-    end))
+        if c:FindFirstChild("HasBuso") then B.offSince = nil return end
+        B.offSince = B.offSince or tick()
+        if tick() - B.offSince < 1 or tick() - B.at < 2 then return end  -- J is a toggle: let your own presses settle
+        B.at = tick()
+        X.CF("Buso")  -- exactly what the J handler sends
+        task.wait(1)
+        if c:FindFirstChild("HasBuso") then
+            B.offSince = nil
+            dbg("main", "AUTO HAKI: armament haki on", true)
+        else
+            dbg("main", "AUTO HAKI: CommF_(Buso) sent but no HasBuso yet - retrying in 2 s", true)
+        end
+    end)
+end
+do  -- AUTO V3 (race ability, T, only while fighting)
+    local RaceAbilityTools = {"Last Resort", "Agility", "Water Body", "Heavenly Blood", "Heightened Senses", "Energy Core", "Primordial Reign"}
+    local V = {nextUse = 0, logAt = 0}
+    X.addFeature("AutoRaceV3", 0.4, function()
+        if not F.AutoRaceV3 or F.MasterToggle == false then return end
+        local c, h = X.alive()
+        if not h or tick() < V.nextUse then return end
+        if tick() - math.max(X._combatAt or 0, X._seaFightAt or 0, X._hitAt or 0) >= 4 then return end
+        local bp = LP:FindFirstChildOfClass("Backpack")
+        local tool
+        for _, n in RaceAbilityTools do
+            if (bp and bp:FindFirstChild(n)) or c:FindFirstChild(n) then tool = n break end
+        end
+        if not tool then
+            if tick() > V.logAt then V.logAt = tick() + 30; dbg("main", "AUTO V3: no race ability tool (V3 not unlocked?)", true) end
+            return
+        end
+        V.nextUse = tick() + 6  -- real cooldown unknown: the server ignores early presses
+        if X.pressKey(Enum.KeyCode.T) then
+            dbg("main", "AUTO V3: T pressed (" .. tool .. ")", true)
+        else
+            CommE:FireServer("ActivateAbility")
+            dbg("main", "AUTO V3: chat focused -> CommE(ActivateAbility) (" .. tool .. ")", true)
+        end
+    end)
 end
 do  -- AUTO V4 (transform when the race bar is full)
-    local nextTry, logState, method = 0, 0, nil
-    local function transformed(c) local tr = c:FindFirstChild("RaceTransformed"); return tr and tr.Value == true end
+    local V = {nextTry = 0, logAt = 0, method = nil}
+    local function transformed(c) local tr = c:FindFirstChild("RaceTransformed"); return tr ~= nil and tr.Value == true end
     local function waitTransformed(c, secs)
         local t = tick()
         while tick() - t < secs do if transformed(c) then return true end task.wait(0.1) end
@@ -6138,52 +6192,47 @@ do  -- AUTO V4 (transform when the race bar is full)
             if not tool or not h then return end
             local prev = c:FindFirstChildOfClass("Tool")
             h:EquipTool(tool); task.wait(0.15)
-            pcall(function() tool:Activate() end)
+            tool:Activate()
             task.wait(0.3)
             if prev and prev ~= tool and prev.Parent then h:EquipTool(prev) end
         end},
     }
-    trackThread(task.spawn(function()
-        while not X.Killed do
-            task.wait(0.5)
-            local ok, err = pcall(function()
-                if not F.AutoRaceV4 or F.MasterToggle == false then return end
-                local c, h = X.alive()
-                if not h or tick() < nextTry then return end
-                local bp = LP:FindFirstChildOfClass("Backpack")
-                local hasAw = c:FindFirstChild("Awakening") or (bp and bp:FindFirstChild("Awakening"))
-                local en = c:FindFirstChild("RaceEnergy")
-                if not hasAw or not en then
-                    if tick() > logState then logState = tick() + 30; dbg("main", string.format("AUTO V4: waiting (Awakening tool=%s, RaceEnergy=%s)", tostring(hasAw ~= nil), en and string.format("%.2f", en.Value) or "missing"), true) end
-                    return
-                end
-                if en.Value < 1 or transformed(c) then return end
-                nextTry = tick() + 3
-                -- the method that worked last time goes first
-                local order = {}
-                if method then for _, t in tries do if t[1] == method then order[1] = t end end end
-                for _, t in tries do if t[1] ~= method then order[#order + 1] = t end end
-                for _, t in order do
-                    pcall(t[2], c)
-                    if waitTransformed(c, 1.5) then
-                        method = t[1]
-                        dbg("main", "AUTO V4: transformed via " .. t[1], true)
-                        return
-                    end
-                    dbg("main", "AUTO V4: " .. t[1] .. " did not transform, trying the next way", true)
-                end
-                dbg("main", "AUTO V4: no method transformed (bar " .. string.format("%.2f", en.Value) .. ")", true)
-                nextTry = tick() + 10
-            end)
-            if not ok then dbg("main", "AUTO V4 error: " .. tostring(err), true) end
+    X.addFeature("AutoRaceV4", 0.5, function()
+        if not F.AutoRaceV4 or F.MasterToggle == false then return end
+        local c, h = X.alive()
+        if not h or tick() < V.nextTry then return end
+        local bp = LP:FindFirstChildOfClass("Backpack")
+        local hasAw = c:FindFirstChild("Awakening") or (bp and bp:FindFirstChild("Awakening"))
+        local en = c:FindFirstChild("RaceEnergy")
+        if not hasAw or not en then
+            if tick() > V.logAt then V.logAt = tick() + 30; dbg("main", string.format("AUTO V4: waiting (Awakening tool=%s, RaceEnergy=%s)", tostring(hasAw ~= nil), en and string.format("%.2f", en.Value) or "missing"), true) end
+            return
         end
-    end))
+        if en.Value < 1 or transformed(c) then return end
+        V.nextTry = tick() + 3
+        local order = {}
+        if V.method then for _, t in tries do if t[1] == V.method then order[1] = t end end end
+        for _, t in tries do if t[1] ~= V.method then order[#order + 1] = t end end
+        for _, t in order do
+            -- each attempt in its own throw-away thread too (the event / tool run game code)
+            task.spawn(function() pcall(t[2], c) end)
+            if waitTransformed(c, 1.5) then
+                V.method = t[1]
+                dbg("main", "AUTO V4: transformed via " .. t[1], true)
+                return
+            end
+            dbg("main", "AUTO V4: " .. t[1] .. " did not transform, trying the next way", true)
+        end
+        dbg("main", "AUTO V4: no method transformed (bar " .. string.format("%.2f", en.Value) .. ")", true)
+        V.nextTry = tick() + 10
+    end)
 end
 Tabs.Main:AddParagraph({Title="xSerndev v6.1", Content="lv" .. LP.Data.Level.Value .. " | " .. LP.Data.Race.Value .. " | " .. World.Current()})
 Tabs.Main:AddToggle("MasterToggle",{Title="Master Toggle", Default=true}):OnChanged(function(v) F.MasterToggle=v; dbg("main","master="..tostring(v), true) end); F.MasterToggle=true
 Tabs.Main:AddToggle("AntiAFK",{Title="Anti-AFK (silent)", Default=false}):OnChanged(function(v) F.AntiAFK=v; if v then U.enableAntiAFK() else U.disableAntiAFK() end end)
 Tabs.Main:AddToggle("AutoDodge",{Title="Auto Dodge", Default=false}):OnChanged(function(v) F.AutoDodge=v end)
 Tabs.Main:AddToggle("AutoObservation",{Title="Auto Observation haki (E, re-enables after it breaks)", Default=false}):OnChanged(function(v) F.AutoObservation=v end)
+Tabs.Main:AddToggle("AutoBuso",{Title="Auto Haki (J, armament / body haki)", Default=false}):OnChanged(function(v) F.AutoBuso=v end)
 Tabs.Main:AddToggle("AutoRaceV3",{Title="Auto V3 race ability (T) in fights: sea events, farm, bosses", Default=false}):OnChanged(function(v) F.AutoRaceV3=v end)
 Tabs.Main:AddToggle("AutoRaceV4",{Title="Auto V4 transform (Y) when the race bar is full", Default=false}):OnChanged(function(v) F.AutoRaceV4=v end)
 -- INFINITE ZOOM: Player.CameraMaxZoomDistance is what the default camera scripts clamp the scroll zoom to.
