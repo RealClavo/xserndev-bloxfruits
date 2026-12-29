@@ -6665,9 +6665,15 @@ local BountyState = {
     runnerBan = {},         -- [uid] = tick() ban-expiry
 }
 -- how long a target may stay too far away before we give up on them
-local CHASE_GIVEUP_SECONDS = 8
+local CHASE_GIVEUP_SECONDS = 10
 local CHASE_GIVEUP_DIST    = 250     -- "too far away" threshold for giveup
 local RUNNER_BAN_SECONDS   = 20      -- ban a confirmed runner for N seconds
+-- TARGET LOCK-ON: once we're chasing someone, don't switch to another target
+-- just because they moved a bit further away. We stay locked until the current
+-- target is unreachable (dead / safe-zone / runner-banned). This fixes the
+-- "quits mid-tween when they stand still" complaint — before, if another
+-- player happened to spawn closer during the tween, we'd re-pick immediately.
+local TARGET_LOCK_TIMEOUT  = 15      -- max seconds to hold the lock without progress
 
 local BountyKeys = {"AutoBounty","BountyM1Weapon","BountyHoverHeight","BountyM1Delay","BountySkillGap",
     "BountyAutoHop","BountyKillsPerPlayer","BountyRetreatHP","BountyEngageHP","BountyAutoLoadCfg"}
@@ -7069,6 +7075,18 @@ end
 -- Pick the nearest alive, hittable player (team + safezone filtered).
 -- Distance is measured in 3D from LP's HRP. Scans the ENTIRE server, uses the
 -- BF GetPlayerLocation remote for players outside our streaming range.
+-- Validate a specific target still meets all pick criteria. Returns (pos,hasLocal)
+-- when still valid, nil otherwise.
+local function _targetStillValid(p)
+    if not p or not p.Parent then return nil end
+    if teamExcludes(p) then return nil end
+    if _recentlyDied(p.UserId) then return nil end
+    if not _playerLikelyAlive(p) then return nil end
+    local pos, hasLocal = _getPlayerPos(p)
+    if not pos then return nil end
+    if posInSafeZone(pos) then return nil end
+    return pos, hasLocal
+end
 local function nearestBountyTarget()
     BDBG("nearestBountyTarget: tick start; LP.Team=%s",
         LP.Team and LP.Team.Name or "nil")
@@ -7082,6 +7100,30 @@ local function nearestBountyTarget()
             dbg("bounty", "LP is in a safe zone -> no target picked", true)
         end
         return nil
+    end
+    -- TARGET LOCK-ON with break-ratio: keep the locked target UNLESS another
+    -- player is dramatically closer (< locked_dist * LOCK_BREAK_RATIO). This
+    -- stops mid-tween switching when a locked target is 2000 studs away and
+    -- someone 1800 studs away is suddenly marginally closer, while still
+    -- allowing a switch to an obviously-closer player who spawned next to us.
+    local LOCK_BREAK_RATIO = 0.5    -- new target must be at most 50% of locked's distance
+    local lockDist = nil
+    local locked = BountyState.lastTarget
+    if locked and tick() - (BountyState.lastTargetAt or 0) < TARGET_LOCK_TIMEOUT then
+        local pos, hasLocal = _targetStillValid(locked)
+        if pos then
+            lockDist = (pos - myHrp.Position).Magnitude
+            BDBG("nearestBountyTarget: existing LOCK %s @ %.0f (age %.1fs), will break only if someone < %.0f studs",
+                locked.Name, lockDist, tick() - BountyState.lastTargetAt,
+                lockDist * LOCK_BREAK_RATIO)
+        else
+            BDBG("nearestBountyTarget: lock on %s broken (invalid)", locked.Name)
+            BountyState.chase[locked.UserId] = nil
+            BountyState.lastTarget = nil
+            locked = nil
+        end
+    else
+        locked = nil
     end
     local best, bd, bestPos, bestLocal
     local myPos = myHrp.Position
@@ -7102,11 +7144,9 @@ local function nearestBountyTarget()
                 local ago = tick() - (BountyState.recentDead[p.UserId] or 0)
                 BDBG("  [SKIP] %s: died %.1fs ago (cooldown %ds)",
                     p.Name, ago, RECENT_DEAD_COOLDOWN)
-            elseif BountyState.runnerBan[p.UserId]
-                   and tick() < BountyState.runnerBan[p.UserId] then
-                skipped[#skipped+1] = p.Name .. "(runner-ban)"
-                local rem = BountyState.runnerBan[p.UserId] - tick()
-                BDBG("  [SKIP] %s: runner-ban %.1fs remaining", p.Name, rem)
+            -- runner-ban is NOT a hard skip anymore (user wants pure
+            -- nearest-wins). Banned players stay in the candidate pool so
+            -- "closest" always picks the truly nearest player on the map.
             elseif not _playerLikelyAlive(p) then
                 skipped[#skipped+1] = p.Name .. "(dead)"
                 BDBG("  [SKIP] %s: not alive", p.Name)
@@ -7136,11 +7176,24 @@ local function nearestBountyTarget()
             end
         end
     end
+    -- LOCK-ON evaluation: if we had a locked target and nobody beats it by
+    -- LOCK_BREAK_RATIO, keep the lock. Otherwise the new nearest wins.
+    if locked and lockDist then
+        local lockedPos = select(1, _getPlayerPos(locked))
+        if best and best ~= locked and bd < lockDist * LOCK_BREAK_RATIO then
+            BDBG("LOCK BREAK: %s @ %.0f beats locked %s @ %.0f by >%.0f%% → switching",
+                best.Name, bd, locked.Name, lockDist, (1 - LOCK_BREAK_RATIO) * 100)
+        else
+            BDBG("LOCK HOLD: keeping %s @ %.0f (new best was %s @ %.0f)",
+                locked.Name, lockDist,
+                best and best.Name or "nobody", bd or -1)
+            best, bd, bestPos = locked, lockDist, lockedPos
+        end
+    end
     if best then
-        BDBG("nearestBountyTarget: WINNER %s @ %.0f studs (%s)",
-            best.Name, bd, bestLocal and "local" or "remote")
-        dbg("bounty", string.format("TARGET -> %s @ %.0f studs (%s)",
-            best.Name, bd, bestLocal and "local" or "remote"), true)
+        BDBG("nearestBountyTarget: WINNER %s @ %.0f studs",
+            best.Name, bd)
+        dbg("bounty", string.format("TARGET -> %s @ %.0f studs", best.Name, bd), true)
     else
         BDBG("nearestBountyTarget: NO WINNER. skipped=[%s]",
             table.concat(skipped, ", "))
@@ -7289,7 +7342,10 @@ local function _bountyMixPhase(target)
     end
     BDBG("mix(%s): PICK=%s -> equip", target.Name, pick)
     equipByTooltip(pick)
-    task.wait(0.05)
+    -- longer settle: BF's registerHit validates against the currently-equipped
+    -- tool; a 50ms wait sometimes fires before the equip replicates → the hit
+    -- credits the previous weapon type. 150ms matches skillRotate.
+    task.wait(0.15)
     local ok = _rawHitTarget(target)
     BDBG("mix(%s): rawHit=%s with %s", target.Name, tostring(ok), pick)
     if ok then _markHitType(uid, pick) end
@@ -7335,14 +7391,23 @@ local function bountySkillRotate(target)
     end
     BDBG("skillRotate(%s): slot=%d wname=%s key=%s -> equip + press",
         target.Name, slot, wname, tostring(BountyKeyEnum[kIdx]))
+    -- Was the tool already equipped? If yes, no settle wait needed.
+    local c = LP.Character
+    local held = c and c:FindFirstChildOfClass("Tool")
+    local alreadyHeld = held and held.ToolTip == wname
     equipByTooltip(wname)
+    if not alreadyHeld then
+        -- BF needs a moment after equip before skill-keys register on the new
+        -- tool. 20ms was too short — skills fired against the previous tool or
+        -- got eaten entirely. 150ms gives Backpack->Character replication time.
+        task.wait(0.15)
+    end
     local hrp = target.Character and target.Character:FindFirstChild("HumanoidRootPart")
     if not hrp then
         BDBG("skillRotate(%s): target HRP nil -> abort press", target.Name)
         return
     end
-    -- HARD AIM at the enemy: rotate char + camera BEFORE the skill press, and again AFTER
-    -- a tiny settle so the game's skill-fire uses the already-aligned camera ray (not forward).
+    -- HARD AIM: char + camera + mouse direction toward enemy before press.
     local function aim()
         local _, myR = getChar()
         if myR then
@@ -7350,15 +7415,21 @@ local function bountySkillRotate(target)
             pcall(function() myR.AssemblyLinearVelocity = Vector3.zero end)
         end
         local cam = workspace.CurrentCamera
-        if cam then pcall(function() cam.CFrame = CFrame.lookAt(cam.CFrame.Position, hrp.Position) end) end
+        if cam then
+            pcall(function()
+                cam.CFrame = CFrame.lookAt(cam.CFrame.Position, hrp.Position)
+            end)
+        end
     end
     aim()
-    task.wait(0.02)  -- let the camera cframe replicate
-    aim()  -- re-aim right before keypress (enemy may have moved)
+    task.wait(0.05)
+    aim()
     local k = BountyKeyEnum[kIdx]
     pcall(function()
+        -- Longer hold (120ms) — many BF skills poll key state on their own
+        -- frame; a 50ms press can land between frames and miss.
         VIM:SendKeyEvent(true, k, false, game)
-        task.wait(0.05)
+        task.wait(0.12)
         VIM:SendKeyEvent(false, k, false, game)
     end)
     -- Credit this weapon type to the target's hit-mix. A skill press fires a
@@ -7410,27 +7481,44 @@ trackThread(task.spawn(function()
             wasEnabled = true
             local _, r, h = getChar()
             local hpPct = (h and h.MaxHealth and h.MaxHealth > 0) and (h.Health / h.MaxHealth * 100) or 100
-            -- retreat gate
+            -- Retreat gate with STRICT handoff so the attack branch can't
+            -- tween-back-to-target on the same tick a retreat started.
+            local prevRetreating = BountyState.retreating
             if not BountyState.retreating and hpPct <= (S.BountyRetreatHP or 35) then
                 BountyState.retreating = true
                 BountyState._retreatTPAt = 0
+                BountyState.lastTarget = nil    -- drop target lock so re-engage picks fresh
+                BountyState.chase = {}          -- reset chase timers, old data is stale
+                pcall(stopTween)                -- kill any in-flight attack tween
+                BDBG("RETREAT START: hpPct=%.1f threshold=%d", hpPct, S.BountyRetreatHP or 35)
                 dbg("bounty", ("RETREAT: hp %.0f%% <= %d%%"):format(hpPct, S.BountyRetreatHP or 35), true)
                 notify("Bounty", ("Retreating (%.0f%% HP)"):format(hpPct), 3)
             elseif BountyState.retreating and hpPct >= (S.BountyEngageHP or 60) then
                 BountyState.retreating = false
+                BountyState._retreatTPAt = 0
+                BountyState.lastTarget = nil    -- re-pick cleanly
+                pcall(stopTween)                -- stop the climb tween so engage tween can fire fresh
+                BDBG("RE-ENGAGE: hpPct=%.1f threshold=%d", hpPct, S.BountyEngageHP or 60)
                 dbg("bounty", ("RE-ENGAGE: hp %.0f%% >= %d%%"):format(hpPct, S.BountyEngageHP or 60), true)
                 notify("Bounty", ("Re-engaging (%.0f%% HP)"):format(hpPct), 3)
             end
             if BountyState.retreating then
-                -- platform-stand so gravity won't fight the tween (char would fall otherwise)
+                -- On the very tick the retreat STARTED we already did stopTween
+                -- above. From now on only re-issue the climb tween every 3s so
+                -- it doesn't fight itself.
                 if h then pcall(function() h.PlatformStand = true end) end
                 if r then
                     pcall(function() r.AssemblyLinearVelocity = Vector3.zero end)
+                    pcall(function() r.AssemblyAngularVelocity = Vector3.zero end)
                 end
                 if r and tick() - (BountyState._retreatTPAt or 0) > 3 then
                     BountyState._retreatTPAt = tick()
                     local rp = retreatPos()
-                    if rp then tween(rp, S.TweenSpeed or 170, 0) end
+                    if rp then
+                        BDBG("retreat: tween -> (%.0f,%.0f,%.0f) speed=%d",
+                            rp.X, rp.Y, rp.Z, S.TweenSpeed or 170)
+                        tween(rp, S.TweenSpeed or 170, 0)
+                    end
                 end
                 task.wait(0.5)
             else
@@ -7474,63 +7562,12 @@ trackThread(task.spawn(function()
                             thrp and string.format("%.0f,%.0f,%.0f", thrp.Position.X, thrp.Position.Y, thrp.Position.Z) or "?",
                             tvel.X, tvel.Y, tvel.Z, tvel.Magnitude, eta,
                             predictedPos.X, predictedPos.Y, predictedPos.Z)
-                        -- RUNNER DETECTION — ban ONLY if all of these hold:
-                        --   (a) target is far right now (> CHASE_GIVEUP_DIST)
-                        --   (b) chased for at least CHASE_GIVEUP_SECONDS
-                        --   (c) target is moving under its own power > RUNNER_MIN_SPEED
-                        --   (d) RECENT progress is stagnant — dist not meaningfully
-                        --       dropping. We look only at the LAST window: the distance
-                        --       we had 2-3 seconds ago vs now. If "now" isn't at least
-                        --       MIN_PROGRESS studs closer, we're stuck.
-                        -- This fixes the false-positive where a long tween to a static
-                        -- target would ban them: in that case rawDist decreases
-                        -- monotonically → progress is huge → no ban.
-                        local RUNNER_MIN_SPEED = 20
-                        local MIN_PROGRESS     = 150   -- studs we must have closed over the window
-                        local runnerBanned = false
-                        local chase = BountyState.chase[uid]
-                        if rawDist > CHASE_GIVEUP_DIST then
-                            if not chase then
-                                BountyState.chase[uid] = {
-                                    startAt = tick(),
-                                    windowStartAt = tick(),
-                                    windowStartDist = rawDist,
-                                }
-                            else
-                                local chasedFor = tick() - chase.startAt
-                                local windowAge = tick() - chase.windowStartAt
-                                local tgtSpeed = tvel.Magnitude
-                                -- After each window elapses, evaluate progress and
-                                -- either ban, reset the window, or keep going.
-                                if windowAge >= CHASE_GIVEUP_SECONDS then
-                                    local progress = chase.windowStartDist - rawDist
-                                    local moveOk = tgtSpeed > RUNNER_MIN_SPEED
-                                    local stuckOk = progress < MIN_PROGRESS
-                                    BDBG("chase(%s): window elapsed, progress=%.0f studs (need >=%.0f to clear), tgtSpeed=%.0f",
-                                        target.Name, progress, MIN_PROGRESS, tgtSpeed)
-                                    if moveOk and stuckOk then
-                                        BDBG("RUNNER DETECTED: %s moved %.0f stud/s, we closed only %.0f studs over %.1fs -> banning %ds",
-                                            target.Name, tgtSpeed, progress, windowAge, RUNNER_BAN_SECONDS)
-                                        dbg("bounty", ("runner %s banned for %ds"):format(target.Name, RUNNER_BAN_SECONDS), true)
-                                        BountyState.runnerBan[uid] = tick() + RUNNER_BAN_SECONDS
-                                        BountyState.chase[uid] = nil
-                                        pcall(stopTween)
-                                        runnerBanned = true
-                                    else
-                                        -- Making progress OR target is stationary → new window
-                                        chase.windowStartAt = tick()
-                                        chase.windowStartDist = rawDist
-                                    end
-                                end
-                            end
-                        else
-                            if chase then
-                                BDBG("chase(%s): caught up (d=%.0f), reset", target.Name, rawDist)
-                                BountyState.chase[uid] = nil
-                            end
-                        end
+                        -- Runner-ban disabled per user request: always chase
+                        -- the nearest player, even if they're outrunning us.
+                        -- The target lock-on in nearestBountyTarget handles the
+                        -- "don't switch mid-tween" problem on its own.
                         local anchorPos = predictedPos
-                        if not runnerBanned and anchorPos and r then
+                        if anchorPos and r then
                             local hoverPos = anchorPos + Vector3.new(0, S.BountyHoverHeight or 20, 0)
                             local toHover = (r.Position - hoverPos).Magnitude
                             local inPosition = toHover <= 10
