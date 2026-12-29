@@ -6615,6 +6615,8 @@ Tabs.Bounty:AddParagraph({Title="Bounty Farm", Content="Hunts nearest real playe
 Tabs.Bounty:AddToggle("AutoBounty",{Title="Auto Bounty Farm", Default=false}):OnChanged(function(v) F.AutoBounty=v end)
 
 Tabs.Bounty:AddDropdown("BountyM1Weapon",{Title="M1s weapon", Values={"Melee","Sword"}, Default="Melee", Multi=false}):OnChanged(function(v) F.BountyM1Weapon=v end); F.BountyM1Weapon="Melee"
+Tabs.Bounty:AddToggle("BountyEnableM1",{Title="Enable continuous M1s (off = only moves/skills)", Default=true}):OnChanged(function(v) F.BountyEnableM1=v end); F.BountyEnableM1=true
+Tabs.Bounty:AddToggle("BountyDeepDbg",{Title="Deep bounty debug (verbose logs — for sharing)", Default=false}):OnChanged(function(v) F.BountyDeepDbg=v end); F.BountyDeepDbg=false
 
 Tabs.Bounty:AddSlider("BountyHoverHeight",{Title="Hover height above player", Default=20, Min=4, Max=40, Rounding=0}):OnChanged(function(v) S.BountyHoverHeight=v end); S.BountyHoverHeight=20
 Tabs.Bounty:AddSlider("BountyM1Delay",{Title="M1 delay (ms)", Default=20, Min=1, Max=100, Rounding=0}):OnChanged(function(v) S.BountyM1Delay=v end); S.BountyM1Delay=20
@@ -6631,6 +6633,21 @@ Tabs.Bounty:AddToggle("BountyAutoLoadCfg",{Title="Auto-load bounty config on inj
     if hasfs then pcall(function() writefile(CFG .. "/bounty_autoload.txt", v and "1" or "0") end) end
 end)
 
+-- DEEP BOUNTY DEBUG: prints ONLY to the executor console (no UI log pane, no
+-- logfile append) so it stays easy to copy/paste and doesn't bloat the script's
+-- normal log file. Gated by F.BountyDeepDbg toggle in the Bounty tab.
+local function BDBG(fmt, ...)
+    if not F.BountyDeepDbg then return end
+    local args = {...}
+    local msg
+    if #args > 0 then
+        local ok, s = pcall(string.format, fmt, table.unpack(args))
+        msg = ok and s or (tostring(fmt).." [fmt-err]")
+    else
+        msg = tostring(fmt)
+    end
+    print(("[%s] [bdbg] %s"):format(os.date("%H:%M:%S"), msg))
+end
 -- BOUNTY LOOP STATE
 local BountyState = {
     killCounts = {},        -- [userId] = kills counted against them this session
@@ -6715,20 +6732,26 @@ local function _refreshSafeZoneCache()
     _safeZoneCache.parts = {}
     _safeZoneCache.at = tick()
     _safeZoneCache.invalidated = false
+    local rootNames = {"SafeZones", "_WorldOrigin.SafeZones", "Map.SafeZones"}
     local roots = {
         workspace:FindFirstChild("SafeZones"),
         workspace:FindFirstChild("_WorldOrigin") and workspace._WorldOrigin:FindFirstChild("SafeZones"),
         workspace:FindFirstChild("Map") and workspace.Map:FindFirstChild("SafeZones"),
     }
-    for _, root in ipairs(roots) do
+    for i, root in ipairs(roots) do
         if root then
+            local before = #_safeZoneCache.parts
             for _, d in root:GetDescendants() do
                 if d:IsA("BasePart") then
                     table.insert(_safeZoneCache.parts, d)
                 end
             end
+            BDBG("SZ cache: %s -> +%d parts", rootNames[i], #_safeZoneCache.parts - before)
+        else
+            BDBG("SZ cache: %s -> MISSING", rootNames[i])
         end
     end
+    BDBG("SZ cache REFRESH complete: %d parts total", #_safeZoneCache.parts)
 end
 local function _getSafeZoneParts()
     if _safeZoneCache.invalidated or (tick() - _safeZoneCache.at > 10) then
@@ -6744,7 +6767,8 @@ local SZ_MARGIN_XZ = 6
 local SZ_MARGIN_Y  = 150
 local function posInSafeZone(pos)
     if not pos then return false end
-    for _, part in _getSafeZoneParts() do
+    local parts = _getSafeZoneParts()
+    for _, part in parts do
         if part.Parent then
             local ok, local_p = pcall(function() return part.CFrame:PointToObjectSpace(pos) end)
             if ok then
@@ -6752,39 +6776,68 @@ local function posInSafeZone(pos)
                 if math.abs(local_p.X) <= hs.X + SZ_MARGIN_XZ
                    and math.abs(local_p.Z) <= hs.Z + SZ_MARGIN_XZ
                    and math.abs(local_p.Y) <= hs.Y + SZ_MARGIN_Y then
+                    BDBG("posInSafeZone HIT: pos=(%.0f,%.0f,%.0f) matched %s size=(%.0f,%.0f,%.0f)",
+                        pos.X, pos.Y, pos.Z, part:GetFullName(), part.Size.X, part.Size.Y, part.Size.Z)
                     return true
                 end
             end
         end
     end
+    if F.BountyDeepDbg and ((BountyState._posSZmissLog or 0) + 2 < tick()) then
+        BountyState._posSZmissLog = tick()
+        BDBG("posInSafeZone MISS: pos=(%.0f,%.0f,%.0f) cache=%d parts",
+            pos.X, pos.Y, pos.Z, #parts)
+    end
     return false
 end
 local function inSafeZone(p)
     local c = p.Character
-    if not c then return false end
-    if c:FindFirstChildOfClass("ForceField") then return true end
+    if not c then
+        BDBG("inSafeZone(%s): no character", p.Name)
+        return false
+    end
+    if c:FindFirstChildOfClass("ForceField") then
+        BDBG("inSafeZone(%s): ForceField present -> true", p.Name)
+        return true
+    end
     local hrp = c:FindFirstChild("HumanoidRootPart")
-    if hrp and posInSafeZone(hrp.Position) then return true end
+    if hrp and posInSafeZone(hrp.Position) then
+        BDBG("inSafeZone(%s): HRP in SZ -> true", p.Name)
+        return true
+    end
     return false
 end
 -- Secondary signal: the "Safe Zone - PvP disabled" banner exists in PlayerGui
 -- when the character is inside a safe zone. If we can find ANY visible UI
 -- containing those exact words, it's a safe zone.
+-- CRITICAL: also check ScreenGui.Enabled up the chain (common on BF banners)
+-- and match case-insensitively, since BF has used both "Safe Zone" and "SAFE ZONE".
 local function _pgSafeZoneBannerVisible()
     local pg = LP:FindFirstChildOfClass("PlayerGui")
     if not pg then return false end
     for _, gui in pg:GetDescendants() do
         if gui:IsA("TextLabel") or gui:IsA("TextButton") then
-            local txt = gui.Text or ""
-            if txt:find("Safe Zone") and txt:find("PvP") then
-                -- walk up and verify it's actually visible
+            local txt = (gui.Text or ""):lower()
+            if txt:find("safe zone") and (txt:find("pvp") or txt:find("disabled")) then
+                -- walk up and verify every layer is visible
                 local vis = true
                 local walker = gui
                 while walker and walker ~= pg do
-                    if walker:IsA("GuiObject") and not walker.Visible then vis = false; break end
+                    if walker:IsA("GuiObject") and walker.Visible == false then vis = false; break end
+                    if walker:IsA("ScreenGui") and walker.Enabled == false then vis = false; break end
+                    if walker:IsA("LayerCollector") and walker.Enabled == false then vis = false; break end
                     walker = walker.Parent
                 end
-                if vis then return true end
+                if vis then
+                    BDBG("_pgSafeZoneBannerVisible HIT: %s text=%q", gui:GetFullName(), gui.Text or "")
+                    if (BountyState._bannerLog or 0) + 5 < tick() then
+                        BountyState._bannerLog = tick()
+                        dbg("bounty", "safe-zone banner detected via PlayerGui", true)
+                    end
+                    return true
+                else
+                    BDBG("_pgSafeZoneBannerVisible match-but-hidden: %s", gui:GetFullName())
+                end
             end
         end
     end
@@ -6794,9 +6847,15 @@ end
 -- (server would reject anyway + spam "Cannot attack players in a Safe Zone!")
 local function lpInSafeZone()
     local c = LP.Character
-    if not c then return false end
-    if c:FindFirstChildOfClass("ForceField") then return true end
-    if _pgSafeZoneBannerVisible() then return true end
+    if not c then BDBG("lpInSafeZone: LP.Character nil"); return false end
+    if c:FindFirstChildOfClass("ForceField") then
+        BDBG("lpInSafeZone: ForceField -> true")
+        return true
+    end
+    if _pgSafeZoneBannerVisible() then
+        BDBG("lpInSafeZone: banner -> true")
+        return true
+    end
     local hrp = c:FindFirstChild("HumanoidRootPart")
     if hrp and posInSafeZone(hrp.Position) then return true end
     return false
@@ -6820,7 +6879,12 @@ BountyState.recentDead = BountyState.recentDead or {}
 BountyState._deathWatch = BountyState._deathWatch or {}
 local RECENT_DEAD_COOLDOWN = 6
 local function _markDead(uid)
-    if uid then BountyState.recentDead[uid] = tick() end
+    if uid then
+        BountyState.recentDead[uid] = tick()
+        local p = Players:GetPlayerByUserId(uid)
+        BDBG("_markDead: uid=%d name=%s cooldown=%ds", uid,
+            p and p.Name or "?", RECENT_DEAD_COOLDOWN)
+    end
 end
 local function _recentlyDied(uid)
     local at = BountyState.recentDead[uid]
@@ -6853,35 +6917,63 @@ for _, p in Players:GetPlayers() do _wireDeathWatch(p) end
 pcall(function()
     Players.PlayerAdded:Connect(_wireDeathWatch)
 end)
-local function _getRemotePlayerPos(p)
-    local cache = BountyState._locCache[p.Name]
-    if cache and tick() - cache.at < 5 then
-        return cache.pos
+-- BF has no reliable server remote that returns another player's position.
+-- "GetPlayerLocation" does not exist in v31. Instead we FORCE REPLICATION of
+-- the target by setting LP.ReplicationFocus to them. Once Roblox streams their
+-- char into our workspace we can read HRP normally. Cache the request so we
+-- don't keep flipping focus every tick.
+BountyState._focusQueue = BountyState._focusQueue or {}
+BountyState._focusIdx = BountyState._focusIdx or 0
+local function _requestStream(p)
+    if not p or not p.Parent then return end
+    local isNew = not BountyState._focusQueue[p.UserId]
+    BountyState._focusQueue[p.UserId] = tick()
+    if isNew then
+        BDBG("_requestStream: queued %s (uid=%d), queueSize=%d",
+            p.Name, p.UserId, (function()
+                local n = 0; for _ in pairs(BountyState._focusQueue) do n=n+1 end; return n
+            end)())
     end
-    local ok, res = pcall(function()
-        return CommF_:InvokeServer("GetPlayerLocation", p.Name)
-    end)
-    local pos = nil
-    if ok and res then
-        if typeof(res) == "Vector3" then pos = res
-        elseif typeof(res) == "CFrame" then pos = res.Position
-        elseif typeof(res) == "table" then
-            if typeof(res.Position) == "Vector3" then pos = res.Position
-            elseif typeof(res.CFrame) == "CFrame" then pos = res.CFrame.Position
-            elseif typeof(res[1]) == "Vector3" then pos = res[1]
-            elseif typeof(res[1]) == "CFrame" then pos = res[1].Position
+end
+-- Every tick, rotate ReplicationFocus to one queued player so Roblox streams
+-- them in. Running on a separate task so it never blocks the attack loop.
+task.spawn(function()
+    while not (getgenv().xSern and getgenv().xSern.Killed) do
+        task.wait(0.25)
+        local pending = {}
+        for uid, at in pairs(BountyState._focusQueue) do
+            if tick() - at < 3 then pending[#pending+1] = uid
+            else BountyState._focusQueue[uid] = nil end
+        end
+        if #pending > 0 then
+            BountyState._focusIdx = BountyState._focusIdx + 1
+            local uid = pending[((BountyState._focusIdx - 1) % #pending) + 1]
+            local p = Players:GetPlayerByUserId(uid)
+            if p and p.Character then
+                pcall(function() LP.ReplicationFocus = p.Character end)
+                BDBG("stream-task: ReplicationFocus -> %s (char present now)", p.Name)
+            else
+                BDBG("stream-task: wanted uid=%d name=%s but p.Character=%s",
+                    uid, p and p.Name or "?", tostring(p and p.Character))
             end
+        else
+            pcall(function() LP.ReplicationFocus = nil end)
         end
     end
-    BountyState._locCache[p.Name] = {at = tick(), pos = pos}
-    return pos
-end
--- Returns (position, hasLocalChar). Prefers the local HRP (free, no rate-limit)
--- and only falls back to the remote when the character isn't streamed to us.
+end)
+-- Returns (position, hasLocalChar). Local HRP preferred; if the char isn't
+-- streamed yet, queue a focus request and return nil for this tick.
 local function _getPlayerPos(p)
     local hrp = p.Character and p.Character:FindFirstChild("HumanoidRootPart")
-    if hrp then return hrp.Position, true end
-    return _getRemotePlayerPos(p), false
+    if hrp then
+        BDBG("_getPlayerPos(%s): local HRP @ (%.0f,%.0f,%.0f)", p.Name,
+            hrp.Position.X, hrp.Position.Y, hrp.Position.Z)
+        return hrp.Position, true
+    end
+    BDBG("_getPlayerPos(%s): no local HRP (char=%s), queuing stream",
+        p.Name, tostring(p.Character))
+    _requestStream(p)
+    return nil, false
 end
 -- Streamed-out players have no Humanoid locally. Treat them as alive unless
 -- the server told us otherwise. Only players with a local Humanoid at Health<=0
@@ -6925,10 +7017,13 @@ end
 -- Distance is measured in 3D from LP's HRP. Scans the ENTIRE server, uses the
 -- BF GetPlayerLocation remote for players outside our streaming range.
 local function nearestBountyTarget()
+    BDBG("nearestBountyTarget: tick start; LP.Team=%s",
+        LP.Team and LP.Team.Name or "nil")
     local myHrp = LP.Character and LP.Character:FindFirstChild("HumanoidRootPart")
-    if not myHrp then return nil end
+    if not myHrp then BDBG("nearestBountyTarget: my HRP nil"); return nil end
     _checkPlayerDiedBanner()
     if lpInSafeZone() then
+        BDBG("nearestBountyTarget: LP in safe zone -> abort (no target)")
         if (BountyState._lpSZLog or 0) + 5 < tick() then
             BountyState._lpSZLog = tick()
             dbg("bounty", "LP is in a safe zone -> no target picked", true)
@@ -6938,23 +7033,38 @@ local function nearestBountyTarget()
     local best, bd, bestPos, bestLocal
     local myPos = myHrp.Position
     local skipped = {}
-    for _, p in Players:GetPlayers() do
+    local allPlayers = Players:GetPlayers()
+    BDBG("nearestBountyTarget: scanning %d players, myPos=(%.0f,%.0f,%.0f)",
+        #allPlayers, myPos.X, myPos.Y, myPos.Z)
+    for _, p in allPlayers do
         if p ~= LP then
             _wireDeathWatch(p) -- lazy-wire anyone we missed
             if teamExcludes(p) then
                 skipped[#skipped+1] = p.Name .. "(team)"
+                BDBG("  [SKIP] %s: team-excluded (LP.Team=%s p.Team=%s)",
+                    p.Name, LP.Team and LP.Team.Name or "?",
+                    p.Team and p.Team.Name or "?")
             elseif _recentlyDied(p.UserId) then
                 skipped[#skipped+1] = p.Name .. "(died-recently)"
+                local ago = tick() - (BountyState.recentDead[p.UserId] or 0)
+                BDBG("  [SKIP] %s: died %.1fs ago (cooldown %ds)",
+                    p.Name, ago, RECENT_DEAD_COOLDOWN)
             elseif not _playerLikelyAlive(p) then
                 skipped[#skipped+1] = p.Name .. "(dead)"
+                BDBG("  [SKIP] %s: not alive", p.Name)
             else
                 local pos, hasLocal = _getPlayerPos(p)
                 if not pos then
                     skipped[#skipped+1] = p.Name .. "(no-loc)"
+                    BDBG("  [SKIP] %s: no position (streamed out)", p.Name)
                 elseif posInSafeZone(pos) then
                     skipped[#skipped+1] = p.Name .. "(safe)"
+                    BDBG("  [SKIP] %s: in safe zone at (%.0f,%.0f,%.0f)",
+                        p.Name, pos.X, pos.Y, pos.Z)
                 else
                     local d = (pos - myPos).Magnitude
+                    BDBG("  [CAND] %s: d=%.0f studs (%s)",
+                        p.Name, d, hasLocal and "local-char" or "no-char")
                     if not bd or d < bd then
                         best, bd, bestPos, bestLocal = p, d, pos, hasLocal
                     end
@@ -6963,9 +7073,13 @@ local function nearestBountyTarget()
         end
     end
     if best then
+        BDBG("nearestBountyTarget: WINNER %s @ %.0f studs (%s)",
+            best.Name, bd, bestLocal and "local" or "remote")
         dbg("bounty", string.format("TARGET -> %s @ %.0f studs (%s)",
             best.Name, bd, bestLocal and "local" or "remote"), true)
     else
+        BDBG("nearestBountyTarget: NO WINNER. skipped=[%s]",
+            table.concat(skipped, ", "))
         if (BountyState._noTgtLog or 0) + 5 < tick() then
             BountyState._noTgtLog = tick()
             dbg("bounty", "no target. skipped: " .. table.concat(skipped, ", "), true)
@@ -7085,39 +7199,49 @@ end
 -- should skip the regular attack to avoid double-M1 confusion).
 local function _bountyMixPhase(target)
     local uid = target.UserId
-    if BountyState._mixDone[uid] then return false end
+    if BountyState._mixDone[uid] then
+        BDBG("mix(%s): already done", target.Name)
+        return false
+    end
     local already = _hitTypesForTarget(uid)
     local pool = _availableWeaponTypes()
-    -- find a weapon type we haven't landed on this target yet
+    local alreadyList = {}
+    for k in pairs(already) do alreadyList[#alreadyList+1] = k end
+    BDBG("mix(%s): pool=[%s] already=[%s] need=%d",
+        target.Name, table.concat(pool, ","), table.concat(alreadyList, ","),
+        REQUIRED_HIT_TYPES)
     local pick
     for _, w in pool do
         if not already[w] then pick = w; break end
     end
     if not pick then
-        -- Nothing new to add: mark done if we already crossed the threshold,
-        -- otherwise bail (we only have one weapon type available at all).
         if _countHitTypes(uid) >= REQUIRED_HIT_TYPES then
             BountyState._mixDone[uid] = true
+            BDBG("mix(%s): threshold reached, marking done", target.Name)
+        else
+            BDBG("mix(%s): no fresh weapon type available (pool exhausted)", target.Name)
         end
         return false
     end
+    BDBG("mix(%s): PICK=%s -> equip", target.Name, pick)
     equipByTooltip(pick)
-    -- Brief wait so the equip replicates before the swing
     task.wait(0.05)
     local ok = _rawHitTarget(target)
+    BDBG("mix(%s): rawHit=%s with %s", target.Name, tostring(ok), pick)
     if ok then _markHitType(uid, pick) end
-    -- yield a frame so the next loop tick picks a fresh action cleanly
     return true
 end
 
 local function bountyAttackOnce(target)
     local tc = target.Character
-    if not tc then return end
+    if not tc then BDBG("attackOnce(%s): no char", target.Name); return end
     local hrp = tc:FindFirstChild("HumanoidRootPart")
-    if not hrp then return end
-    -- Equip the user-chosen M1 weapon and land an M1-equivalent hit via registerHit.
+    if not hrp then BDBG("attackOnce(%s): no HRP", target.Name); return end
     bountyEnsureM1Weapon()
-    if _rawHitTarget(target) then
+    local m1w = F.BountyM1Weapon or "Melee"
+    local ok = _rawHitTarget(target)
+    BDBG("attackOnce(%s): M1 weapon=%s rawHit=%s", target.Name, m1w, tostring(ok))
+    if ok then
         _markHitType(target.UserId, F.BountyM1Weapon or "Melee")
     end
 end
@@ -7140,10 +7264,19 @@ local function bountySkillRotate(target)
         end
         if haveTool then break end
     end
-    if not haveTool then return end
+    if not haveTool then
+        BDBG("skillRotate(%s): slot=%d wname=%s key=%s -> no such tool, skip",
+            target.Name, slot, wname, tostring(BountyKeyEnum[kIdx]))
+        return
+    end
+    BDBG("skillRotate(%s): slot=%d wname=%s key=%s -> equip + press",
+        target.Name, slot, wname, tostring(BountyKeyEnum[kIdx]))
     equipByTooltip(wname)
     local hrp = target.Character and target.Character:FindFirstChild("HumanoidRootPart")
-    if not hrp then return end
+    if not hrp then
+        BDBG("skillRotate(%s): target HRP nil -> abort press", target.Name)
+        return
+    end
     -- HARD AIM at the enemy: rotate char + camera BEFORE the skill press, and again AFTER
     -- a tiny settle so the game's skill-fire uses the already-aligned camera ray (not forward).
     local function aim()
@@ -7179,13 +7312,17 @@ local function retreatPos()
 end
 
 local function bountyHop()
-    if BountyState.hopPending then return end
+    if BountyState.hopPending then
+        BDBG("bountyHop: already pending, skip")
+        return
+    end
     BountyState.hopPending = true
+    BDBG("bountyHop: FIRING hopLow(8)")
     dbg("bounty", "HOP triggered — server cleared or no hittable player", true)
     pcall(function() notify("Bounty", "server cleared -> hopping", 5) end)
     task.wait(1)
-    pcall(U.hopLow, 8)
-    -- timeout: if hopLow found nothing, allow retry after 60s (don't lock forever)
+    local ok, err = pcall(U.hopLow, 8)
+    BDBG("bountyHop: hopLow result ok=%s err=%s", tostring(ok), tostring(err))
     task.delay(60, function() BountyState.hopPending = false end)
 end
 
@@ -7253,19 +7390,24 @@ trackThread(task.spawn(function()
                     if alive_now then
                         BountyState.lastTarget = target
                         BountyState.lastTargetAt = tick()
-                        -- Prefer the streamed local HRP for attack reference, otherwise use the
-                        -- remote-provided position so we can tween toward a streamed-out player.
                         local thrp = target.Character and target.Character:FindFirstChild("HumanoidRootPart")
                         local anchorPos = thrp and thrp.Position or tpos
+                        BDBG("loop: target=%s hasLocal=%s anchorPos=%s",
+                            target.Name, tostring(thrp ~= nil),
+                            anchorPos and string.format("(%.0f,%.0f,%.0f)",
+                                anchorPos.X, anchorPos.Y, anchorPos.Z) or "nil")
                         if anchorPos and r then
                             local hoverPos = anchorPos + Vector3.new(0, S.BountyHoverHeight or 20, 0)
                             local toHover = (r.Position - hoverPos).Magnitude
                             local inPosition = toHover <= 10
-                            -- KEEP CHAR AFLOAT during tween + hover so gravity can't pull us to the floor
+                            BDBG("hover: toHover=%.1f studs inPosition=%s (hoverHeight=%d)",
+                                toHover, tostring(inPosition), S.BountyHoverHeight or 20)
                             if h then pcall(function() h.PlatformStand = true end) end
                             pcall(function() r.AssemblyLinearVelocity = Vector3.zero end)
                             pcall(function() r.AssemblyAngularVelocity = Vector3.zero end)
                             if not inPosition then
+                                BDBG("hover: tween -> (%.0f,%.0f,%.0f) speed=%d",
+                                    hoverPos.X, hoverPos.Y, hoverPos.Z, S.TweenSpeed or 170)
                                 tween(hoverPos, S.TweenSpeed or 170, 0)
                             else
                                 pcall(stopTween)
@@ -7273,43 +7415,49 @@ trackThread(task.spawn(function()
                                     r.CFrame = CFrame.lookAt(r.Position, anchorPos)
                                 end)
                             end
-                            -- ATTACK ONLY when:
-                            --   * in position
-                            --   * we're not in a safe zone
-                            --   * target not in one
-                            --   * target's char is streamed to us (otherwise the hit remote has
-                            --     nothing to reference)
                             if inPosition and thrp then
-                                if lpInSafeZone() then
+                                local lpSZ = lpInSafeZone()
+                                local tgtSZ = inSafeZone(target)
+                                BDBG("attack-gate: inPos=%s lpSZ=%s tgtSZ=%s m1=%s",
+                                    tostring(inPosition), tostring(lpSZ),
+                                    tostring(tgtSZ), tostring(F.BountyEnableM1 ~= false))
+                                if lpSZ then
+                                    BDBG("ATTACK SUPPRESSED: LP in safe zone")
                                     if (BountyState._szLog or 0) + 5 < tick() then
                                         BountyState._szLog = tick()
                                         dbg("bounty", "LP in safe zone — attacks suppressed", true)
                                     end
-                                elseif inSafeZone(target) then
+                                elseif tgtSZ then
+                                    BDBG("ATTACK SUPPRESSED: target %s in safe zone", target.Name)
                                     if (BountyState._szLog or 0) + 5 < tick() then
                                         BountyState._szLog = tick()
                                         dbg("bounty", "target entered safe zone — picking next", true)
                                     end
                                 else
+                                    BDBG("ATTACK GO: engaging %s", target.Name)
                                     local cam = workspace.CurrentCamera
                                     pcall(function()
                                         if cam then cam.CFrame = CFrame.lookAt(cam.CFrame.Position, thrp.Position) end
                                     end)
-                                    -- MIX PHASE: ensure >=2 weapon types have hit this target before
-                                    -- going into the heavy M1 rotation (BF flags single-type kills as
-                                    -- "suspicious" and awards no bounty). The mix phase returns true
-                                    -- when it just fired a diversifying shot, in which case we skip
-                                    -- this tick's normal M1 to let the swap replicate cleanly.
-                                    local didMix = _bountyMixPhase(target)
+                                    local m1On = F.BountyEnableM1 ~= false
+                                    local didMix = false
+                                    if m1On then didMix = _bountyMixPhase(target) end
                                     if not didMix then
-                                        bountyAttackOnce(target)
+                                        if m1On then bountyAttackOnce(target) end
                                         if (BountyState._lastSkill or 0) + ((S.BountySkillGap or 1500) / 1000) < tick() then
                                             BountyState._lastSkill = tick()
                                             bountySkillRotate(target)
+                                        else
+                                            BDBG("skill-gate: too soon since last skill (gap=%dms)",
+                                                S.BountySkillGap or 1500)
                                         end
                                     end
                                 end
+                            elseif inPosition and not thrp then
+                                BDBG("attack-gate: inPosition but target not streamed yet, waiting")
                             end
+                        else
+                            BDBG("loop: anchorPos=nil OR r=nil, cannot hover/attack")
                         end
                     end
                     -- check if everyone hittable has been killed N times → hop
@@ -7328,14 +7476,18 @@ trackThread(task.spawn(function()
                                 end
                             end
                         end
-                        if anyFound and allCapped then bountyHop() end
+                        if anyFound and allCapped then
+                            BDBG("all-capped-check: everyone killed %d times -> HOP", threshold)
+                            bountyHop()
+                        end
                     end
                     task.wait((S.BountyM1Delay or 20) / 1000)
                 else
-                    -- no hittable target → hop if enabled and (nobody left OR LP stuck in safe zone)
-                    if F.BountyAutoHop and (not anyHittablePlayer() or lpInSafeZone()) then
-                        bountyHop()
-                    end
+                    local any = anyHittablePlayer()
+                    local lpSZ = lpInSafeZone()
+                    BDBG("no-target branch: anyHittable=%s lpSZ=%s autoHop=%s",
+                        tostring(any), tostring(lpSZ), tostring(F.BountyAutoHop))
+                    if F.BountyAutoHop and (not any or lpSZ) then bountyHop() end
                     task.wait(1)
                 end
             end
