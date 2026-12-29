@@ -2622,6 +2622,24 @@ local function hookInputModule()
                             end
                             P.rocks = list
                         end
+                        -- STREAM AHEAD (v6.14): with StreamingEnabled, rocks only exist on the client once they are
+                        -- streamed in. Log 22:19:07-11: rocks=0 and a clear 500-stud scan, then the rock appeared
+                        -- 20 studs off the bow at 154 studs/s - it simply was not loaded yet. So we ask the server to stream
+                        -- the water ahead (bow direction and goal direction, 600-1500 studs) every 0.5 s.
+                        if workspace.StreamingEnabled and now - (P.streamAt or 0) > 0.5 and not P.streaming then
+                            P.streamAt, P.streaming = now, true
+                            local pts = {}
+                            for _, d in {600, 1000, 1500} do pts[#pts + 1] = Vector3.new(cur.X + flat.X * d, waterY, cur.Z + flat.Z * d) end
+                            local tg = Vector3.new(effTargetVec.X - cur.X, 0, effTargetVec.Z - cur.Z)
+                            if tg.Magnitude > 1 then
+                                tg = tg.Unit
+                                for _, d in {700, 1200} do pts[#pts + 1] = Vector3.new(cur.X + tg.X * d, waterY, cur.Z + tg.Z * d) end
+                            end
+                            task.spawn(function()
+                                for _, sp in pts do pcall(function() LP:RequestStreamAroundAsync(sp, 2) end) end
+                                P.streaming = false
+                            end)
+                        end
                         -- distance along a leg to the first rock box (box inflated by hw); 2D slab test, pure arithmetic
                         local function rockDist(o, dir, len)
                             local best = len
