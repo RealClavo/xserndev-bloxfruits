@@ -74,7 +74,7 @@ local logCache, uiLogBuffer, logFrame = {}, {}, nil
 X.ActiveFlags = {"AutoFarmLevel","AutoMastery","CitizenFarm","BartiloFarm","AutoFarmMaterial","AutoBoss","AutoLeviathanOnly",
     "AutoFrozenDim","AutoRetrieveHeart","AutoSeaEvent","Raid_Dark","AutoChristmas",
     "AutoFruitSniper","AutoRainWait","AutoDraco","AutoElite","AutoStats","AutoBuyHaki","AutoSecretLevels","AutoProspector","AutoM1SeaBeast",
-    "KillAura","SlowPunch","Fly","PlayerNoclip","ESPMaster","AntiAFK","AutoDodge","AutoBounty"}
+    "KillAura","SlowPunch","Fly","PlayerNoclip","ESPMaster","AntiAFK","AutoDodge","AutoBounty","ArgsDumper"}
 X.anyOn = function()
     local F0 = X.Flags
     for _, k in X.ActiveFlags do if F0[k] then return true end end
@@ -6783,11 +6783,129 @@ end
 trackConn(LP.CharacterAdded:Connect(function()
     _safeZoneCache.invalidated = true
 end))
+-- BF character streaming: players outside ~500 studs have p.Character == nil
+-- locally. Fall back to CommF_:InvokeServer("GetPlayerLocation", name) which
+-- returns their server-side Vector3. Cache per-player (~5s) to avoid rate-limit
+-- kicks. The remote may return nil or a table {CFrame=...}/{Position=...}; try
+-- several shapes defensively because BF has tweaked this over versions.
+BountyState._locCache = BountyState._locCache or {}
+-- per-UserId tick() of the last observed death. BF's server-side cooldown is
+-- ~5s; we use 6s to stay clear of the slop. Populated by:
+--   a) a Humanoid.Died event on a streamed-out char becoming streamed-in
+--   b) a Humanoid.HealthChanged that crosses to 0
+--   c) a chat/notification banner saying "Player died recently"
+BountyState.recentDead = BountyState.recentDead or {}
+BountyState._deathWatch = BountyState._deathWatch or {}
+local RECENT_DEAD_COOLDOWN = 6
+local function _markDead(uid)
+    if uid then BountyState.recentDead[uid] = tick() end
+end
+local function _recentlyDied(uid)
+    local at = BountyState.recentDead[uid]
+    return at and (tick() - at < RECENT_DEAD_COOLDOWN)
+end
+local function _wireDeathWatch(p)
+    if not p or p == LP or BountyState._deathWatch[p] then return end
+    BountyState._deathWatch[p] = true
+    local function hook(char)
+        if not char then return end
+        local h = char:FindFirstChildOfClass("Humanoid") or char:WaitForChild("Humanoid", 5)
+        if not h then return end
+        local uid = p.UserId
+        pcall(function()
+            h.Died:Connect(function() _markDead(uid) end)
+        end)
+        pcall(function()
+            h.HealthChanged:Connect(function(hp)
+                if hp <= 0 then _markDead(uid) end
+            end)
+        end)
+    end
+    if p.Character then hook(p.Character) end
+    pcall(function()
+        p.CharacterAdded:Connect(hook)
+    end)
+end
+-- wire everyone currently in, and everyone who joins
+for _, p in Players:GetPlayers() do _wireDeathWatch(p) end
+pcall(function()
+    Players.PlayerAdded:Connect(_wireDeathWatch)
+end)
+local function _getRemotePlayerPos(p)
+    local cache = BountyState._locCache[p.Name]
+    if cache and tick() - cache.at < 5 then
+        return cache.pos
+    end
+    local ok, res = pcall(function()
+        return CommF_:InvokeServer("GetPlayerLocation", p.Name)
+    end)
+    local pos = nil
+    if ok and res then
+        if typeof(res) == "Vector3" then pos = res
+        elseif typeof(res) == "CFrame" then pos = res.Position
+        elseif typeof(res) == "table" then
+            if typeof(res.Position) == "Vector3" then pos = res.Position
+            elseif typeof(res.CFrame) == "CFrame" then pos = res.CFrame.Position
+            elseif typeof(res[1]) == "Vector3" then pos = res[1]
+            elseif typeof(res[1]) == "CFrame" then pos = res[1].Position
+            end
+        end
+    end
+    BountyState._locCache[p.Name] = {at = tick(), pos = pos}
+    return pos
+end
+-- Returns (position, hasLocalChar). Prefers the local HRP (free, no rate-limit)
+-- and only falls back to the remote when the character isn't streamed to us.
+local function _getPlayerPos(p)
+    local hrp = p.Character and p.Character:FindFirstChild("HumanoidRootPart")
+    if hrp then return hrp.Position, true end
+    return _getRemotePlayerPos(p), false
+end
+-- Streamed-out players have no Humanoid locally. Treat them as alive unless
+-- the server told us otherwise. Only players with a local Humanoid at Health<=0
+-- are truly dead.
+local function _playerLikelyAlive(p)
+    local c = p.Character
+    if not c then return true end -- streamed out = probably alive, far away
+    local h = c:FindFirstChildOfClass("Humanoid")
+    if not h then return true end -- loading
+    return h.Health > 0
+end
+-- Fallback: BF shows a red banner "Player died recently, you can't attack them
+-- yet!" when you try to hit someone within the 5s cooldown. If we see this
+-- banner, flag the current target (lastTarget) as recently-dead so the loop
+-- picks a different one immediately.
+local function _checkPlayerDiedBanner()
+    local pg = LP:FindFirstChild("PlayerGui")
+    if not pg then return end
+    for _, d in pg:GetDescendants() do
+        if d:IsA("TextLabel") or d:IsA("TextButton") then
+            local t = d.Text
+            if t and (t:lower():find("died recently")
+                      or t:lower():find("you can't attack them yet")) then
+                -- walk parents, require everything to be Visible/Enabled
+                local vis = true
+                local n = d
+                while n and n ~= pg do
+                    if n:IsA("GuiObject") and n.Visible == false then vis = false; break end
+                    if n:IsA("ScreenGui") and n.Enabled == false then vis = false; break end
+                    n = n.Parent
+                end
+                if vis and BountyState.lastTarget then
+                    _markDead(BountyState.lastTarget.UserId)
+                end
+                return
+            end
+        end
+    end
+end
 -- Pick the nearest alive, hittable player (team + safezone filtered).
--- Distance is measured in 3D from LP's HRP.
+-- Distance is measured in 3D from LP's HRP. Scans the ENTIRE server, uses the
+-- BF GetPlayerLocation remote for players outside our streaming range.
 local function nearestBountyTarget()
     local myHrp = LP.Character and LP.Character:FindFirstChild("HumanoidRootPart")
     if not myHrp then return nil end
+    _checkPlayerDiedBanner()
     if lpInSafeZone() then
         if (BountyState._lpSZLog or 0) + 5 < tick() then
             BountyState._lpSZLog = tick()
@@ -6795,40 +6913,54 @@ local function nearestBountyTarget()
         end
         return nil
     end
-    local best, bd
+    local best, bd, bestPos, bestLocal
     local myPos = myHrp.Position
     local skipped = {}
     for _, p in Players:GetPlayers() do
         if p ~= LP then
-            if not playerAlive(p) then skipped[#skipped+1] = p.Name .. "(dead)"
-            elseif teamExcludes(p) then skipped[#skipped+1] = p.Name .. "(team)"
-            elseif inSafeZone(p) then skipped[#skipped+1] = p.Name .. "(safe)"
+            _wireDeathWatch(p) -- lazy-wire anyone we missed
+            if teamExcludes(p) then
+                skipped[#skipped+1] = p.Name .. "(team)"
+            elseif _recentlyDied(p.UserId) then
+                skipped[#skipped+1] = p.Name .. "(died-recently)"
+            elseif not _playerLikelyAlive(p) then
+                skipped[#skipped+1] = p.Name .. "(dead)"
             else
-                local hrp = p.Character and p.Character:FindFirstChild("HumanoidRootPart")
-                if hrp then
-                    local d = (hrp.Position - myPos).Magnitude
-                    if not bd or d < bd then best, bd = p, d end
+                local pos, hasLocal = _getPlayerPos(p)
+                if not pos then
+                    skipped[#skipped+1] = p.Name .. "(no-loc)"
+                elseif posInSafeZone(pos) then
+                    skipped[#skipped+1] = p.Name .. "(safe)"
+                else
+                    local d = (pos - myPos).Magnitude
+                    if not bd or d < bd then
+                        best, bd, bestPos, bestLocal = p, d, pos, hasLocal
+                    end
                 end
             end
         end
     end
     if best then
-        dbg("bounty", string.format("TARGET -> %s @ %.0f studs", best.Name, bd), true)
+        dbg("bounty", string.format("TARGET -> %s @ %.0f studs (%s)",
+            best.Name, bd, bestLocal and "local" or "remote"), true)
     else
         if (BountyState._noTgtLog or 0) + 5 < tick() then
             BountyState._noTgtLog = tick()
             dbg("bounty", "no target. skipped: " .. table.concat(skipped, ", "), true)
         end
     end
-    return best, bd
+    return best, bd, bestPos
 end
 
--- check if there's ANYONE worth hunting (non-safe-zone, not excluded by team rule, alive)
+-- check if there's ANYONE worth hunting server-wide, including streamed-out
+-- players reachable via the remote. Mirrors nearestBountyTarget's filter.
 local function anyHittablePlayer()
     for _, p in Players:GetPlayers() do
-        if p ~= LP and p.Character and not teamExcludes(p) and not inSafeZone(p) then
-            local h = p.Character:FindFirstChildOfClass("Humanoid")
-            if h and h.Health > 0 then return true end
+        if p ~= LP and not teamExcludes(p)
+           and not _recentlyDied(p.UserId)
+           and _playerLikelyAlive(p) then
+            local pos = _getPlayerPos(p)
+            if pos and not posInSafeZone(pos) then return true end
         end
     end
     return false
@@ -6839,6 +6971,67 @@ end
 local BountyWeapons = {"Melee","Blox Fruit","Sword","Gun"}
 local BountyKeyEnum = {Enum.KeyCode.Z, Enum.KeyCode.X, Enum.KeyCode.C, Enum.KeyCode.V, Enum.KeyCode.F}
 
+-- BF anti-cheat: a kill where only ONE weapon type dealt damage is flagged as
+-- "suspicious kill" → no bounty reward. The server requires >=2 different
+-- weapon types to have landed damage on the target before the killing blow.
+-- We track per-target which types have hit, and run a MIX PHASE that forces
+-- a fresh hit from a not-yet-used type before switching into the regular
+-- high-DPS rotation.
+BountyState.hitTypes = BountyState.hitTypes or {}        -- {[uid]={Melee=true,...}}
+BountyState._mixDone = BountyState._mixDone or {}        -- {[uid]=true} once >=2 types hit
+local REQUIRED_HIT_TYPES = 2
+
+local function _hitTypesForTarget(uid)
+    BountyState.hitTypes[uid] = BountyState.hitTypes[uid] or {}
+    return BountyState.hitTypes[uid]
+end
+local function _countHitTypes(uid)
+    local n, t = 0, _hitTypesForTarget(uid)
+    for _ in pairs(t) do n = n + 1 end
+    return n
+end
+local function _markHitType(uid, weaponName)
+    if not uid or not weaponName then return end
+    local t = _hitTypesForTarget(uid)
+    if not t[weaponName] then
+        t[weaponName] = true
+        dbg("bounty", "weapon-mix: "..weaponName.." on uid "..uid.." (now "
+            .._countHitTypes(uid).."/"..REQUIRED_HIT_TYPES..")", true)
+        if _countHitTypes(uid) >= REQUIRED_HIT_TYPES then
+            BountyState._mixDone[uid] = true
+        end
+    end
+end
+-- Clear tracking when the target dies (respawn resets BF's weapon-damage set)
+-- Hook into the existing _markDead via a wrapper on the Died event callers.
+local _origMarkDead = _markDead
+_markDead = function(uid)
+    _origMarkDead(uid)
+    BountyState.hitTypes[uid] = nil
+    BountyState._mixDone[uid] = nil
+end
+
+-- Does the LP actually hold a tool of this weapon type?
+local function _hasWeapon(weaponName)
+    local c = LP.Character
+    for _, src in {LP.Backpack, c} do
+        if src then
+            for _, t in src:GetChildren() do
+                if t:IsA("Tool") and t.ToolTip == weaponName then return true end
+            end
+        end
+    end
+    return false
+end
+-- Build the list of weapon types that LP can actually use this moment.
+local function _availableWeaponTypes()
+    local out = {}
+    for _, w in BountyWeapons do
+        if _hasWeapon(w) then out[#out+1] = w end
+    end
+    return out
+end
+
 -- cache the last tool we tried to equip, so we're not re-equipping every M1 tick (tool spam)
 local function bountyEnsureM1Weapon()
     local m1w = F.BountyM1Weapon or "Melee"
@@ -6847,18 +7040,64 @@ local function bountyEnsureM1Weapon()
     if held and held.ToolTip == m1w then return end  -- already holding it
     equipByTooltip(m1w)
 end
+
+-- Low-level: fire one registerHit on target. Does NOT equip (caller does that
+-- so the weapon type we mark is the one actually swinging). Returns true on hit.
+local function _rawHitTarget(target)
+    local tc = target.Character
+    if not tc then return false end
+    local parts = {}
+    for _, bp in tc:GetChildren() do
+        if bp:IsA("BasePart") then parts[#parts+1] = {tc, bp} end
+    end
+    if #parts == 0 then return false end
+    local ok = pcall(function()
+        registerHit(parts, tc:FindFirstChild("Head") or parts[1][2])
+    end)
+    return ok
+end
+
+-- MIX PHASE: if the target hasn't yet been struck by REQUIRED_HIT_TYPES
+-- different weapon types, pick one it hasn't been hit with yet, equip it, land
+-- a hit, and mark it. Returns true if a mix-shot was done this tick (caller
+-- should skip the regular attack to avoid double-M1 confusion).
+local function _bountyMixPhase(target)
+    local uid = target.UserId
+    if BountyState._mixDone[uid] then return false end
+    local already = _hitTypesForTarget(uid)
+    local pool = _availableWeaponTypes()
+    -- find a weapon type we haven't landed on this target yet
+    local pick
+    for _, w in pool do
+        if not already[w] then pick = w; break end
+    end
+    if not pick then
+        -- Nothing new to add: mark done if we already crossed the threshold,
+        -- otherwise bail (we only have one weapon type available at all).
+        if _countHitTypes(uid) >= REQUIRED_HIT_TYPES then
+            BountyState._mixDone[uid] = true
+        end
+        return false
+    end
+    equipByTooltip(pick)
+    -- Brief wait so the equip replicates before the swing
+    task.wait(0.05)
+    local ok = _rawHitTarget(target)
+    if ok then _markHitType(uid, pick) end
+    -- yield a frame so the next loop tick picks a fresh action cleanly
+    return true
+end
+
 local function bountyAttackOnce(target)
     local tc = target.Character
     if not tc then return end
     local hrp = tc:FindFirstChild("HumanoidRootPart")
     if not hrp then return end
-    local parts = {}
-    for _, bp in tc:GetChildren() do
-        if bp:IsA("BasePart") then parts[#parts+1] = {tc, bp} end
-    end
-    if #parts == 0 then return end
+    -- Equip the user-chosen M1 weapon and land an M1-equivalent hit via registerHit.
     bountyEnsureM1Weapon()
-    pcall(function() registerHit(parts, tc:FindFirstChild("Head") or parts[1][2]) end)
+    if _rawHitTarget(target) then
+        _markHitType(target.UserId, F.BountyM1Weapon or "Melee")
+    end
 end
 
 local function bountySkillRotate(target)
@@ -6903,6 +7142,11 @@ local function bountySkillRotate(target)
         task.wait(0.05)
         VIM:SendKeyEvent(false, k, false, game)
     end)
+    -- Credit this weapon type to the target's hit-mix. A skill press fires a
+    -- move from that weapon; even if we can't observe damage server-side, if
+    -- the skill reached the target the type is registered. Worst case (skill
+    -- missed) the mix phase still enforces the diversity requirement.
+    _markHitType(target.UserId, wname)
 end
 
 -- retreat: move far above the map so no one can see/hit us
@@ -6967,33 +7211,36 @@ trackThread(task.spawn(function()
                 end
                 task.wait(0.5)
             else
-                local target = nearestBountyTarget()
+                local target, tdist, tpos = nearestBountyTarget()
                 if target then
                     local uid = target.UserId
                     -- track if this target died since last tick → increment kill count
-                    local alive_now = playerAlive(target)
-                    if BountyState.deadThisChase[uid] and alive_now then
+                    -- Only reliable when char is streamed; otherwise skip kill-counting this tick.
+                    local hasLocalChar = target.Character
+                        and target.Character:FindFirstChild("HumanoidRootPart") ~= nil
+                    local alive_now = hasLocalChar and playerAlive(target) or true
+                    if BountyState.deadThisChase[uid] and alive_now and hasLocalChar then
                         BountyState.deadThisChase[uid] = nil
                     end
-                    if not alive_now and not BountyState.deadThisChase[uid] then
+                    if hasLocalChar and not alive_now and not BountyState.deadThisChase[uid] then
                         BountyState.deadThisChase[uid] = true
                         BountyState.killCounts[uid] = (BountyState.killCounts[uid] or 0) + 1
+                        _markDead(uid)   -- enforce BF's 5s respawn cooldown
                         dbg("bounty", ("KILL #" .. BountyState.killCounts[uid] .. " on " .. target.Name), true)
                     end
                     if alive_now then
                         BountyState.lastTarget = target
                         BountyState.lastTargetAt = tick()
+                        -- Prefer the streamed local HRP for attack reference, otherwise use the
+                        -- remote-provided position so we can tween toward a streamed-out player.
                         local thrp = target.Character and target.Character:FindFirstChild("HumanoidRootPart")
-                        if thrp and r then
-                            local hoverPos = thrp.Position + Vector3.new(0, S.BountyHoverHeight or 20, 0)
+                        local anchorPos = thrp and thrp.Position or tpos
+                        if anchorPos and r then
+                            local hoverPos = anchorPos + Vector3.new(0, S.BountyHoverHeight or 20, 0)
                             local toHover = (r.Position - hoverPos).Magnitude
                             local inPosition = toHover <= 10
                             -- KEEP CHAR AFLOAT during tween + hover so gravity can't pull us to the floor
-                            -- (the TweenService tween on HRP CFrame doesn't suppress gravity; without this
-                            -- the char falls between tween frames.)
-                            if h then
-                                pcall(function() h.PlatformStand = true end)
-                            end
+                            if h then pcall(function() h.PlatformStand = true end) end
                             pcall(function() r.AssemblyLinearVelocity = Vector3.zero end)
                             pcall(function() r.AssemblyAngularVelocity = Vector3.zero end)
                             if not inPosition then
@@ -7001,13 +7248,17 @@ trackThread(task.spawn(function()
                             else
                                 pcall(stopTween)
                                 pcall(function()
-                                    r.CFrame = CFrame.lookAt(r.Position, thrp.Position)
+                                    r.CFrame = CFrame.lookAt(r.Position, anchorPos)
                                 end)
                             end
-                            -- ATTACK ONLY when in position AND we're not in a safe zone AND target not in one
-                            if inPosition then
+                            -- ATTACK ONLY when:
+                            --   * in position
+                            --   * we're not in a safe zone
+                            --   * target not in one
+                            --   * target's char is streamed to us (otherwise the hit remote has
+                            --     nothing to reference)
+                            if inPosition and thrp then
                                 if lpInSafeZone() then
-                                    -- disengage: we're in safe zone → don't attack, just hover and wait
                                     if (BountyState._szLog or 0) + 5 < tick() then
                                         BountyState._szLog = tick()
                                         dbg("bounty", "LP in safe zone — attacks suppressed", true)
@@ -7022,10 +7273,18 @@ trackThread(task.spawn(function()
                                     pcall(function()
                                         if cam then cam.CFrame = CFrame.lookAt(cam.CFrame.Position, thrp.Position) end
                                     end)
-                                    bountyAttackOnce(target)
-                                    if (BountyState._lastSkill or 0) + ((S.BountySkillGap or 1500) / 1000) < tick() then
-                                        BountyState._lastSkill = tick()
-                                        bountySkillRotate(target)
+                                    -- MIX PHASE: ensure >=2 weapon types have hit this target before
+                                    -- going into the heavy M1 rotation (BF flags single-type kills as
+                                    -- "suspicious" and awards no bounty). The mix phase returns true
+                                    -- when it just fired a diversifying shot, in which case we skip
+                                    -- this tick's normal M1 to let the swap replicate cleanly.
+                                    local didMix = _bountyMixPhase(target)
+                                    if not didMix then
+                                        bountyAttackOnce(target)
+                                        if (BountyState._lastSkill or 0) + ((S.BountySkillGap or 1500) / 1000) < tick() then
+                                            BountyState._lastSkill = tick()
+                                            bountySkillRotate(target)
+                                        end
                                     end
                                 end
                             end
@@ -7036,11 +7295,14 @@ trackThread(task.spawn(function()
                         local threshold = S.BountyKillsPerPlayer or 3
                         local allCapped, anyFound = true, false
                         for _, p in Players:GetPlayers() do
-                            if p ~= LP and not teamExcludes(p) and not inSafeZone(p) then
-                                anyFound = true
-                                if (BountyState.killCounts[p.UserId] or 0) < threshold then
-                                    allCapped = false
-                                    break
+                            if p ~= LP and not teamExcludes(p) and not _recentlyDied(p.UserId) then
+                                local pos = _getPlayerPos(p)
+                                if pos and not posInSafeZone(pos) then
+                                    anyFound = true
+                                    if (BountyState.killCounts[p.UserId] or 0) < threshold then
+                                        allCapped = false
+                                        break
+                                    end
                                 end
                             end
                         end
@@ -7867,8 +8129,19 @@ getgenv().xSern_ArgDumper = getgenv().xSern_ArgDumper or (function()
     end
     local function flush(reason)
         if #State.buffer == 0 then return end
-        if not hasfs then return end
-        pcall(function() if not isfolder(rootFolder) then makefolder(rootFolder) end end)
+        if not hasfs then
+            dbg("argdumper", "flush skipped: executor has no file API", true)
+            return
+        end
+        -- Always re-check folder existence before writing. Some executors wipe
+        -- their workspace folder between sessions, or isfolder() lies on first call.
+        local folderOk = pcall(function()
+            if not isfolder(rootFolder) then makefolder(rootFolder) end
+        end)
+        if not folderOk or not isfolder(rootFolder) then
+            dbg("argdumper", "FAILED to create/find folder: "..rootFolder, true)
+            return
+        end
         local chunk = State.buffer; State.buffer = {}
         local wrapper = {
             meta = {
@@ -7878,13 +8151,27 @@ getgenv().xSern_ArgDumper = getgenv().xSern_ArgDumper or (function()
             entries = chunk,
         }
         local ok, enc = pcall(function() return HttpService:JSONEncode(wrapper) end)
-        if not ok then return end
-        pcall(function()
+        if not ok then
+            dbg("argdumper", "JSON encode failed on chunk size "..#chunk, true)
+            return
+        end
+        local writeOk, writeErr = pcall(function()
             if not isfile(State.file) then writefile(State.file, enc .. "\n")
             else appendfile(State.file, enc .. "\n") end
         end)
+        if not writeOk then
+            dbg("argdumper", "write FAILED: "..tostring(writeErr), true)
+            return
+        end
         State.totalFlushed = State.totalFlushed + #chunk
         State.lastFlush = tick()
+        -- verify what we wrote actually exists
+        local size = 0
+        pcall(function()
+            if isfile(State.file) then size = #readfile(State.file) end
+        end)
+        dbg("argdumper", ("flushed %d entries to %s (file now %d bytes, reason=%s)")
+            :format(#chunk, State.file, size, reason or "auto"), true)
     end
     local function record(kind, remote, args)
         if not State.enabled then return end
@@ -7954,21 +8241,71 @@ end)()
 
 -- UI entries on the Settings tab
 if getgenv().xSern_ArgDumper.available then
+    local AD = getgenv().xSern_ArgDumper
+    -- Try to resolve an absolute workspace path. Most executors sandbox writefile
+    -- to their OWN workspace folder (Desktop is NOT reachable). We surface the
+    -- true location so the user can open it in Explorer. No executor exposes an
+    -- API to get the absolute path, so we show the common fallback paths.
     Tabs.Settings:AddParagraph({
-        Title = "Args Dumper",
-        Content = "Hooks every RemoteEvent / RemoteFunction call and streams them to Desktop/"
-                  .. getgenv().xSern_ArgDumper.state.folder
-                  .. "/  — buffered, 50 entries or 3s per flush. No hotkeys, toggle here.",
+        Title = "Args Dumper — file location",
+        Content = "Executors sandbox writefile() to their OWN workspace folder (Desktop is blocked).\n"
+            .. "Files go to:  " .. AD.state.folder .. "/dump_<timestamp>.json\n\n"
+            .. "To open this in Explorer, paste ONE of these in the Windows address bar:\n"
+            .. "  Wave:     %localappdata%\\Wave\\workspace\\" .. AD.state.folder .. "\n"
+            .. "  Synapse:  %localappdata%\\Synapse\\workspace\\" .. AD.state.folder .. "\n"
+            .. "  Fluxus:   %localappdata%\\Fluxus\\workspace\\" .. AD.state.folder .. "\n"
+            .. "  Script-Ware: %localappdata%\\ScriptWare\\Workspace\\" .. AD.state.folder .. "\n\n"
+            .. "Buffered 50 entries or 3s per flush. Check executor console for flush logs.",
     })
     Tabs.Settings:AddToggle("ArgsDumper",{Title="Args Dumper (dump all remote args)", Default=false}):OnChanged(function(v)
         F.ArgsDumper = v
-        if v then getgenv().xSern_ArgDumper.enable()
-        else getgenv().xSern_ArgDumper.disable() end
+        if v then
+            if AD.enable() then
+                notify("Args Dumper", "ON. Writing to " .. AD.state.folder, 5)
+            end
+        else
+            AD.disable()
+        end
     end)
-    Tabs.Settings:AddButton({Title="Args Dumper: show stats", Callback=function()
-        local total, buf, flushed, file = getgenv().xSern_ArgDumper.stats()
+    Tabs.Settings:AddButton({Title="Args Dumper: show stats & path", Callback=function()
+        local total, buf, flushed, file = AD.stats()
+        local pathExists = false
+        pcall(function() pathExists = isfile(file) end)
         notify("Args Dumper",
-            string.format("calls=%d buf=%d written=%d\n%s", total, buf, flushed, file), 6)
+            string.format("calls=%d buf=%d written=%d\nfile=%s\nexists=%s",
+                total, buf, flushed, file, tostring(pathExists)), 10)
+        print("[ArgDumper] file =", file)
+        print("[ArgDumper] exists =", pathExists)
+        print("[ArgDumper] folder =", AD.state.folder)
+    end})
+    Tabs.Settings:AddButton({Title="Args Dumper: force flush now", Callback=function()
+        -- Hacky but effective: toggle disable (which flushes) and if it was on,
+        -- re-enable. If it was off, just note nothing was buffered.
+        local total, buf, flushed, _ = AD.stats()
+        if buf == 0 then
+            notify("Args Dumper", "buffer empty, nothing to flush", 4)
+            return
+        end
+        local wasOn = AD.state.enabled
+        AD.disable()  -- triggers flush("manual_stop")
+        if wasOn then AD.enable() end
+        notify("Args Dumper", "force-flushed "..buf.." entries", 4)
+    end})
+    Tabs.Settings:AddButton({Title="Args Dumper: verify file is being written", Callback=function()
+        local _, _, _, file = AD.stats()
+        local info = "file="..file.."\n"
+        pcall(function()
+            if isfile(file) then
+                local content = readfile(file)
+                info = info .. "size="..#content.." bytes\nfirst 300 chars:\n"
+                    .. content:sub(1, 300)
+            else
+                info = info .. "FILE DOES NOT EXIST YET\n"
+                    .. "folder exists? " .. tostring(isfolder(AD.state.folder))
+            end
+        end)
+        notify("Args Dumper", info, 15)
+        print("[ArgDumper verify]", info)
     end})
 else
     Tabs.Settings:AddParagraph({Title="Args Dumper", Content="Unavailable: this executor lacks hookmetamethod."})
