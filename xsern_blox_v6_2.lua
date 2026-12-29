@@ -6734,17 +6734,24 @@ local function bountySkillRotate(target)
     equipByTooltip(wname)
     local hrp = target.Character and target.Character:FindFirstChild("HumanoidRootPart")
     if not hrp then return end
-    -- aim then press skill key
-    pcall(function()
+    -- HARD AIM at the enemy: rotate char + camera BEFORE the skill press, and again AFTER
+    -- a tiny settle so the game's skill-fire uses the already-aligned camera ray (not forward).
+    local function aim()
         local _, myR = getChar()
-        if myR then myR.CFrame = CFrame.lookAt(myR.Position, hrp.Position) end
+        if myR then
+            pcall(function() myR.CFrame = CFrame.lookAt(myR.Position, hrp.Position) end)
+            pcall(function() myR.AssemblyLinearVelocity = Vector3.zero end)
+        end
         local cam = workspace.CurrentCamera
-        if cam then cam.CFrame = CFrame.lookAt(cam.CFrame.Position, hrp.Position) end
-    end)
+        if cam then pcall(function() cam.CFrame = CFrame.lookAt(cam.CFrame.Position, hrp.Position) end) end
+    end
+    aim()
+    task.wait(0.02)  -- let the camera cframe replicate
+    aim()  -- re-aim right before keypress (enemy may have moved)
     local k = BountyKeyEnum[kIdx]
     pcall(function()
         VIM:SendKeyEvent(true, k, false, game)
-        task.wait(0.04)
+        task.wait(0.05)
         VIM:SendKeyEvent(false, k, false, game)
     end)
 end
@@ -6771,12 +6778,14 @@ end
 trackThread(task.spawn(function()
     local wasEnabled = false
     while not X.Killed do
-        -- toggle-off cleanup: reset transient state when user disables bounty mid-run
+        -- toggle-off cleanup: reset transient state + STOP any in-flight tween when user disables bounty mid-run
         if not F.AutoBounty and wasEnabled then
             wasEnabled = false
             BountyState.retreating = false
             BountyState.hopPending = false
             BountyState._retreatTPAt = 0
+            pcall(stopTween)
+            dbg("bounty", "disabled → tween stopped", true)
         end
         if F.AutoBounty and alive() then
             wasEnabled = true
@@ -6825,20 +6834,29 @@ trackThread(task.spawn(function()
                             -- TWEEN to the hover point (NOT teleport). Only re-tween when we're
                             -- more than 8 studs away from the ideal hover pos, so the tween keeps
                             -- running smoothly instead of restarting every tick.
-                            if toHover > 8 then
+                            local inPosition = toHover <= 10  -- true when we've arrived above the player
+                            if not inPosition then
                                 tween(hoverPos, S.TweenSpeed or 170, 0)
                             else
-                                -- within hover distance → just face the target so skills aim right
+                                -- within hover distance: stop any lingering tween, lock in place facing target
+                                pcall(stopTween)
                                 pcall(function()
                                     r.CFrame = CFrame.lookAt(r.Position, thrp.Position)
                                     r.AssemblyLinearVelocity = Vector3.zero
                                 end)
                             end
-                            -- attack regardless of hover distance (M1 register works from anywhere)
-                            bountyAttackOnce(target)
-                            if (BountyState._lastSkill or 0) + ((S.BountySkillGap or 1500) / 1000) < tick() then
-                                BountyState._lastSkill = tick()
-                                bountySkillRotate(target)
+                            -- ATTACK ONLY when we're actually hovering above the player (NOT while tweening there)
+                            if inPosition then
+                                -- always face target + aim camera at target so moves go toward enemy, never forward
+                                local cam = workspace.CurrentCamera
+                                pcall(function()
+                                    if cam then cam.CFrame = CFrame.lookAt(cam.CFrame.Position, thrp.Position) end
+                                end)
+                                bountyAttackOnce(target)
+                                if (BountyState._lastSkill or 0) + ((S.BountySkillGap or 1500) / 1000) < tick() then
+                                    BountyState._lastSkill = tick()
+                                    bountySkillRotate(target)
+                                end
                             end
                         end
                     end
@@ -7567,6 +7585,7 @@ local function doUninject()
     dbg("uninject","start", true)
     X.Killed = true
     for k in pairs(F) do F[k] = false end
+    pcall(function() if getgenv().xSern_ArgDumper and getgenv().xSern_ArgDumper.available then getgenv().xSern_ArgDumper.disable() end end)
     pcall(U.stopESP); pcall(stopTween); pcall(U.disableAntiAFK)
     pcall(stopSitLock); pcall(stopGodMode); pcall(releaseAllKeys); pcall(stopBoatBoost)
     pcall(function() getgenv().xSern_playerNoclip.stop() end)
@@ -7609,6 +7628,181 @@ local function doUninject()
     print("[xSerndev v4] uninjected - char state restored")
 end
 X.Uninject = doUninject
+
+----[ ARGS DUMPER — integrated into Settings tab ]----
+-- Hooks __namecall → every FireServer/InvokeServer/FireAllClients.
+-- Writes to Desktop/args_dump_<GameName>/dump_<YYYYMMDD_HHMMSS>.json
+-- Toggle in Settings replaces the F7/F8 hotkeys of the standalone version.
+getgenv().xSern_ArgDumper = getgenv().xSern_ArgDumper or (function()
+    if not hookmetamethod then return {available=false, reason="no hookmetamethod"} end
+    local MarketplaceService = game:GetService("MarketplaceService")
+    local gameName = "UnknownGame"
+    pcall(function()
+        local info = MarketplaceService:GetProductInfo(game.PlaceId)
+        if info and info.Name then
+            gameName = info.Name:gsub("[^%w%._ %-]", "_"):gsub(" +", "_"):sub(1, 60)
+        end
+    end)
+    local rootFolder = "args_dump_" .. gameName
+    local sessionStamp = os.date("%Y%m%d_%H%M%S")
+    local sessionFile  = rootFolder .. "/dump_" .. sessionStamp .. ".json"
+    local MAX_DEPTH, MAX_TBL_KEYS, MAX_STR = 6, 40, 500
+    local State = {
+        enabled = false, buffer = {}, bufLimit = 50, flushEvery = 3,
+        lastFlush = tick(), totalCalls = 0, totalFlushed = 0,
+        gameName = gameName, folder = rootFolder, file = sessionFile,
+    }
+    local function serialize(v, depth)
+        depth = depth or 0
+        if depth > MAX_DEPTH then return "<max-depth>" end
+        local t = typeof(v)
+        if t == "nil" then return nil end
+        if t == "boolean" or t == "number" then return v end
+        if t == "string" then
+            if #v > MAX_STR then return v:sub(1, MAX_STR) .. "...<truncated>" end
+            return v
+        end
+        if t == "Vector3" then return {_type="Vector3", x=v.X, y=v.Y, z=v.Z} end
+        if t == "Vector2" then return {_type="Vector2", x=v.X, y=v.Y} end
+        if t == "CFrame"  then return {_type="CFrame", components={v:GetComponents()}} end
+        if t == "Color3"   then return {_type="Color3", r=v.R, g=v.G, b=v.B} end
+        if t == "UDim"     then return {_type="UDim", scale=v.Scale, offset=v.Offset} end
+        if t == "UDim2"    then return {_type="UDim2", xs=v.X.Scale, xo=v.X.Offset, ys=v.Y.Scale, yo=v.Y.Offset} end
+        if t == "EnumItem" or t == "Enum" then return {_type=t, value=tostring(v)} end
+        if t == "NumberSequence" or t == "ColorSequence" or t == "NumberRange" then
+            return {_type=t, value=tostring(v)}
+        end
+        if t == "BrickColor" then return {_type="BrickColor", name=v.Name} end
+        if t == "Instance" then
+            local full = v.Name
+            pcall(function() full = v:GetFullName() end)
+            return {_type="Instance", class=v.ClassName, name=v.Name, path=full}
+        end
+        if t == "buffer" then return "<buffer>" end
+        if t == "table" then
+            local out, n = {}, 0
+            local isArray = true
+            for k in pairs(v) do if type(k) ~= "number" then isArray = false; break end end
+            for k, val in pairs(v) do
+                n = n + 1
+                if n > MAX_TBL_KEYS then out._truncated = true; break end
+                local key = isArray and k or (type(k) == "string" and k or tostring(k))
+                out[key] = serialize(val, depth + 1)
+            end
+            return out
+        end
+        local ok, s = pcall(tostring, v)
+        return "<" .. t .. ":" .. (ok and s or "?") .. ">"
+    end
+    local function flush(reason)
+        if #State.buffer == 0 then return end
+        if not hasfs then return end
+        pcall(function() if not isfolder(rootFolder) then makefolder(rootFolder) end end)
+        local chunk = State.buffer; State.buffer = {}
+        local wrapper = {
+            meta = {
+                flushed_at = os.time(), flushed_clock = os.clock(),
+                count = #chunk, reason = reason or "auto", session = sessionStamp,
+            },
+            entries = chunk,
+        }
+        local ok, enc = pcall(function() return HttpService:JSONEncode(wrapper) end)
+        if not ok then return end
+        pcall(function()
+            if not isfile(State.file) then writefile(State.file, enc .. "\n")
+            else appendfile(State.file, enc .. "\n") end
+        end)
+        State.totalFlushed = State.totalFlushed + #chunk
+        State.lastFlush = tick()
+    end
+    local function record(kind, remote, args)
+        if not State.enabled then return end
+        local path = remote.Name
+        pcall(function() path = remote:GetFullName() end)
+        local entry = {
+            t = os.time(), clock = os.clock(), kind = kind,
+            remote = {class = remote.ClassName, name = remote.Name, path = path},
+            args = {},
+        }
+        local argCount = select("#", table.unpack(args))
+        for i = 1, argCount do entry.args[i] = serialize(args[i]) end
+        entry.arg_count = argCount
+        table.insert(State.buffer, entry)
+        State.totalCalls = State.totalCalls + 1
+        if #State.buffer >= State.bufLimit or (tick() - State.lastFlush) > State.flushEvery then
+            flush("buffer_or_time")
+        end
+    end
+    -- install __namecall hook ONCE (idempotent against re-executes via getgenv cache)
+    local origNamecall
+    origNamecall = hookmetamethod(game, "__namecall", function(self, ...)
+        local method = getnamecallmethod()
+        if State.enabled and typeof(self) == "Instance" then
+            if method == "FireServer" and self:IsA("RemoteEvent") then
+                record("FireServer", self, {...})
+            elseif method == "InvokeServer" and self:IsA("RemoteFunction") then
+                record("InvokeServer", self, {...})
+            elseif method == "FireAllClients" and self:IsA("RemoteEvent") then
+                record("FireAllClients", self, {...})
+            end
+        end
+        return origNamecall(self, ...)
+    end)
+    -- periodic flush loop
+    task.spawn(function()
+        while not (getgenv().xSern and getgenv().xSern.Killed) do
+            task.wait(State.flushEvery)
+            if State.enabled and #State.buffer > 0 and (tick() - State.lastFlush) > State.flushEvery then
+                flush("time")
+            end
+        end
+    end)
+    return {
+        available = true,
+        state = State,
+        enable = function()
+            if not hasfs then
+                notify("Args Dumper", "executor lacks file API", 4)
+                return false
+            end
+            State.enabled = true
+            State.lastFlush = tick()
+            notify("Args Dumper", "ON -> " .. State.file, 4)
+            return true
+        end,
+        disable = function()
+            State.enabled = false
+            flush("manual_stop")
+            notify("Args Dumper", ("OFF | %d calls logged"):format(State.totalCalls), 4)
+        end,
+        stats = function()
+            return State.totalCalls, #State.buffer, State.totalFlushed, State.file
+        end,
+    }
+end)()
+
+-- UI entries on the Settings tab
+if getgenv().xSern_ArgDumper.available then
+    Tabs.Settings:AddParagraph({
+        Title = "Args Dumper",
+        Content = "Hooks every RemoteEvent / RemoteFunction call and streams them to Desktop/"
+                  .. getgenv().xSern_ArgDumper.state.folder
+                  .. "/  — buffered, 50 entries or 3s per flush. No hotkeys, toggle here.",
+    })
+    Tabs.Settings:AddToggle("ArgsDumper",{Title="Args Dumper (dump all remote args)", Default=false}):OnChanged(function(v)
+        F.ArgsDumper = v
+        if v then getgenv().xSern_ArgDumper.enable()
+        else getgenv().xSern_ArgDumper.disable() end
+    end)
+    Tabs.Settings:AddButton({Title="Args Dumper: show stats", Callback=function()
+        local total, buf, flushed, file = getgenv().xSern_ArgDumper.stats()
+        notify("Args Dumper",
+            string.format("calls=%d buf=%d written=%d\n%s", total, buf, flushed, file), 6)
+    end})
+else
+    Tabs.Settings:AddParagraph({Title="Args Dumper", Content="Unavailable: this executor lacks hookmetamethod."})
+end
+
 Tabs.Settings:AddButton({Title="Uninject", Callback=doUninject})
 local CFG_FILE = CFG .. "/default.json"
 local function saveConfig()
