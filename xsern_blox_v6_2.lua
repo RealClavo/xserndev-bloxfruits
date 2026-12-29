@@ -6714,11 +6714,12 @@ local function _getSafeZoneParts()
     end
     return _safeZoneCache.parts
 end
--- Safezone parts are typically a flat disk/plate on the ground, so the HRP sits
--- ABOVE the part's Y extent even when in the zone. Treat each part as a VERTICAL
--- COLUMN: match the X/Z OBB footprint, ignore Y entirely. Also add a small
--- outer margin because the server-side radius is slightly larger than the mesh.
-local SZ_MARGIN = 6
+-- Safezone parts are typically flat disks on the ground. Extend the OBB
+-- vertically by a fixed range (±150 studs) so HRP standing on top still matches,
+-- but don't make it infinite or the whole map registers as safezone.
+-- Horizontal margin: 6 studs outside the mesh (server radius > visual).
+local SZ_MARGIN_XZ = 6
+local SZ_MARGIN_Y  = 150
 local function posInSafeZone(pos)
     if not pos then return false end
     for _, part in _getSafeZoneParts() do
@@ -6726,7 +6727,9 @@ local function posInSafeZone(pos)
             local ok, local_p = pcall(function() return part.CFrame:PointToObjectSpace(pos) end)
             if ok then
                 local hs = part.Size * 0.5
-                if math.abs(local_p.X) <= hs.X + SZ_MARGIN and math.abs(local_p.Z) <= hs.Z + SZ_MARGIN then
+                if math.abs(local_p.X) <= hs.X + SZ_MARGIN_XZ
+                   and math.abs(local_p.Z) <= hs.Z + SZ_MARGIN_XZ
+                   and math.abs(local_p.Y) <= hs.Y + SZ_MARGIN_Y then
                     return true
                 end
             end
@@ -6785,22 +6788,37 @@ end))
 local function nearestBountyTarget()
     local myHrp = LP.Character and LP.Character:FindFirstChild("HumanoidRootPart")
     if not myHrp then return nil end
-    if lpInSafeZone() then return nil end
+    if lpInSafeZone() then
+        if (BountyState._lpSZLog or 0) + 5 < tick() then
+            BountyState._lpSZLog = tick()
+            dbg("bounty", "LP is in a safe zone -> no target picked", true)
+        end
+        return nil
+    end
     local best, bd
     local myPos = myHrp.Position
+    local skipped = {}
     for _, p in Players:GetPlayers() do
-        if p ~= LP and playerAlive(p) and not teamExcludes(p) and not inSafeZone(p) then
-            local hrp = p.Character and p.Character:FindFirstChild("HumanoidRootPart")
-            if hrp then
-                local d = (hrp.Position - myPos).Magnitude
-                if not bd or d < bd then
-                    best, bd = p, d
+        if p ~= LP then
+            if not playerAlive(p) then skipped[#skipped+1] = p.Name .. "(dead)"
+            elseif teamExcludes(p) then skipped[#skipped+1] = p.Name .. "(team)"
+            elseif inSafeZone(p) then skipped[#skipped+1] = p.Name .. "(safe)"
+            else
+                local hrp = p.Character and p.Character:FindFirstChild("HumanoidRootPart")
+                if hrp then
+                    local d = (hrp.Position - myPos).Magnitude
+                    if not bd or d < bd then best, bd = p, d end
                 end
             end
         end
     end
     if best then
         dbg("bounty", string.format("TARGET -> %s @ %.0f studs", best.Name, bd), true)
+    else
+        if (BountyState._noTgtLog or 0) + 5 < tick() then
+            BountyState._noTgtLog = tick()
+            dbg("bounty", "no target. skipped: " .. table.concat(skipped, ", "), true)
+        end
     end
     return best, bd
 end
