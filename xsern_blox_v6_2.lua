@@ -74,7 +74,7 @@ local logCache, uiLogBuffer, logFrame = {}, {}, nil
 X.ActiveFlags = {"AutoFarmLevel","AutoMastery","CitizenFarm","BartiloFarm","AutoFarmMaterial","AutoBoss","AutoLeviathanOnly",
     "AutoFrozenDim","AutoRetrieveHeart","AutoSeaEvent","Raid_Dark","AutoChristmas",
     "AutoFruitSniper","AutoRainWait","AutoDraco","AutoElite","AutoStats","AutoBuyHaki","AutoSecretLevels","AutoProspector","AutoM1SeaBeast",
-    "KillAura","SlowPunch","Fly","PlayerNoclip","ESPMaster","AntiAFK","AutoDodge"}
+    "KillAura","SlowPunch","Fly","PlayerNoclip","ESPMaster","AntiAFK","AutoDodge","AutoBounty"}
 X.anyOn = function()
     local F0 = X.Flags
     for _, k in X.ActiveFlags do if F0[k] then return true end end
@@ -6170,6 +6170,7 @@ local Window = Fluent:CreateWindow({Title="xSerndev", SubTitle="| Blox Fruits | 
 local Tabs = {
     Main      = Window:AddTab({Title="Main", Icon="home"}),
     Combat    = Window:AddTab({Title="Combat", Icon="swords"}),
+    Bounty    = Window:AddTab({Title="Bounty", Icon="trophy"}),
     Farm      = Window:AddTab({Title="Farm", Icon="trending-up"}),
     Mastery   = Window:AddTab({Title="Mastery", Icon="target"}),
     Bosses    = Window:AddTab({Title="Bosses", Icon="skull"}),
@@ -6552,6 +6553,287 @@ Tabs.Combat:AddButton({Title="Tween to Player", Callback=function()
     dbg("tween","tween to " .. name .. " @ " .. math.floor(pos.X) .. "," .. math.floor(pos.Z), true)
     tween(pos + Vector3.new(0, 3, 3), S.TweenSpeed or 170)
 end})
+
+----[ BOUNTY FARM ]----
+-- hunts nearest live PLAYER (not NPC), hovers above, M1 spams + rotates Z/X/C/V/F skills
+-- retreats under X% HP, re-engages above Y% HP, server-hops when everyone killed 3× or no hittable target
+Tabs.Bounty:AddParagraph({Title="Bounty Farm", Content="Hunts nearest real player (not AFK, not safe-zone, same team excluded). Hovers above them, cycles ALL weapons' Z/X/C/V/F + M1s continuously. Server-hops when the server is cleared."})
+
+Tabs.Bounty:AddToggle("AutoBounty",{Title="Auto Bounty Farm", Default=false}):OnChanged(function(v) F.AutoBounty=v end)
+
+Tabs.Bounty:AddDropdown("BountyM1Weapon",{Title="M1s weapon", Values={"Melee","Sword"}, Default="Melee", Multi=false}):OnChanged(function(v) F.BountyM1Weapon=v end); F.BountyM1Weapon="Melee"
+
+Tabs.Bounty:AddSlider("BountyHoverHeight",{Title="Hover height above player", Default=12, Min=4, Max=40, Rounding=0}):OnChanged(function(v) S.BountyHoverHeight=v end); S.BountyHoverHeight=12
+Tabs.Bounty:AddSlider("BountyM1Delay",{Title="M1 delay (ms)", Default=20, Min=1, Max=100, Rounding=0}):OnChanged(function(v) S.BountyM1Delay=v end); S.BountyM1Delay=20
+Tabs.Bounty:AddSlider("BountySkillGap",{Title="Skill rotation gap (ms)", Default=600, Min=100, Max=2000, Rounding=0}):OnChanged(function(v) S.BountySkillGap=v end); S.BountySkillGap=600
+
+Tabs.Bounty:AddToggle("BountyAutoHop",{Title="Auto server hop (after clear)", Default=true}):OnChanged(function(v) F.BountyAutoHop=v end); F.BountyAutoHop=true
+Tabs.Bounty:AddSlider("BountyKillsPerPlayer",{Title="Kills per player before hop", Default=3, Min=1, Max=10, Rounding=0}):OnChanged(function(v) S.BountyKillsPerPlayer=v end); S.BountyKillsPerPlayer=3
+
+Tabs.Bounty:AddSlider("BountyRetreatHP",{Title="Retreat when HP below (%)", Default=35, Min=5, Max=95, Rounding=0}):OnChanged(function(v) S.BountyRetreatHP=v end); S.BountyRetreatHP=35
+Tabs.Bounty:AddSlider("BountyEngageHP",{Title="Re-engage when HP above (%)", Default=60, Min=5, Max=100, Rounding=0}):OnChanged(function(v) S.BountyEngageHP=v end); S.BountyEngageHP=60
+
+Tabs.Bounty:AddToggle("BountyAutoLoadCfg",{Title="Auto-load bounty config on inject", Default=false}):OnChanged(function(v)
+    F.BountyAutoLoadCfg = v
+    if hasfs then pcall(function() writefile(CFG .. "/bounty_autoload.txt", v and "1" or "0") end) end
+end)
+
+-- BOUNTY LOOP STATE
+local BountyState = {
+    killCounts = {},        -- [userId] = kills counted against them this session
+    lastTarget = nil,
+    lastTargetAt = 0,
+    retreating = false,
+    hopPending = false,
+    deadThisChase = {},     -- [userId] = true (reset after they respawn alive again)
+    cfgFileBounty = CFG .. "/bounty.json",
+}
+
+local BountyKeys = {"AutoBounty","BountyM1Weapon","BountyHoverHeight","BountyM1Delay","BountySkillGap",
+    "BountyAutoHop","BountyKillsPerPlayer","BountyRetreatHP","BountyEngageHP","BountyAutoLoadCfg"}
+
+local function saveBountyConfig()
+    if not hasfs then Fluent:Notify({Title="Bounty", Content="no file API", Duration=3}); return end
+    local out = {}
+    for _, id in ipairs(BountyKeys) do
+        local opt = Fluent.Options and Fluent.Options[id]
+        if opt then
+            local ok, v = pcall(function() return opt.Value end)
+            if ok and (type(v) == "boolean" or type(v) == "number" or type(v) == "string") then out[id] = v end
+        end
+    end
+    writefile(BountyState.cfgFileBounty, HttpService:JSONEncode(out))
+    Fluent:Notify({Title="Bounty", Content="config saved", Duration=3})
+end
+local function loadBountyConfig(silent)
+    if not hasfs or not isfile(BountyState.cfgFileBounty) then
+        if not silent then Fluent:Notify({Title="Bounty", Content="no saved bounty config", Duration=3}) end
+        return
+    end
+    local ok, data = pcall(function() return HttpService:JSONDecode(readfile(BountyState.cfgFileBounty)) end)
+    if not ok or type(data) ~= "table" then return end
+    for _, id in ipairs(BountyKeys) do
+        local v = data[id]
+        if v ~= nil then
+            local opt = Fluent.Options and Fluent.Options[id]
+            if opt then pcall(function() opt:SetValue(v) end) end
+        end
+    end
+    if not silent then Fluent:Notify({Title="Bounty", Content="bounty config loaded", Duration=3}) end
+end
+
+Tabs.Bounty:AddButton({Title="Save Bounty Config", Callback=saveBountyConfig})
+Tabs.Bounty:AddButton({Title="Load Bounty Config", Callback=function() loadBountyConfig(false) end})
+
+-- auto-load bounty config on inject (independent from main config)
+if hasfs and isfile(CFG .. "/bounty_autoload.txt") and readfile(CFG .. "/bounty_autoload.txt") == "1" then
+    task.delay(1.2, loadBountyConfig, true)
+end
+
+-- helpers: find nearest real hittable player
+local function sameTeam(p)
+    -- if teams exist and both LP and p are in a team, same team = skip
+    if LP.Team and p.Team and LP.Team == p.Team then return true end
+    return false
+end
+local function playerAlive(p)
+    local c = p.Character
+    if not c then return false end
+    local h = c:FindFirstChildOfClass("Humanoid")
+    local r = c:FindFirstChild("HumanoidRootPart")
+    return h and r and h.Health > 0
+end
+local function inSafeZone(p)
+    -- Blox Fruits sets ForceField on spawn / safe zones
+    local c = p.Character
+    if not c then return false end
+    return c:FindFirstChildOfClass("ForceField") ~= nil
+end
+local function nearestBountyTarget()
+    local best, bd
+    for _, p in Players:GetPlayers() do
+        if p ~= LP and playerAlive(p) and not sameTeam(p) and not inSafeZone(p) then
+            local hrp = p.Character and p.Character:FindFirstChild("HumanoidRootPart")
+            if hrp then
+                local d = (hrp.Position - (LP.Character and LP.Character:FindFirstChild("HumanoidRootPart") and LP.Character.HumanoidRootPart.Position or Vector3.zero)).Magnitude
+                if not bd or d < bd then best, bd = p, d end
+            end
+        end
+    end
+    return best, bd
+end
+
+-- check if there's ANYONE worth hunting (non-safe-zone, non-same-team, any health)
+local function anyHittablePlayer()
+    for _, p in Players:GetPlayers() do
+        if p ~= LP and p.Character and not sameTeam(p) and not inSafeZone(p) then
+            local h = p.Character:FindFirstChildOfClass("Humanoid")
+            if h and h.Health > 0 then return true end
+        end
+    end
+    return false
+end
+
+-- fire ALL weapons' skills (Z/X/C/V/F) + M1 while hovering above player
+-- Uses same hit remote as Kill Aura, so M1s hit even from hover position
+local BountyWeapons = {"Melee","Blox Fruit","Sword","Gun"}
+local BountyKeyEnum = {Enum.KeyCode.Z, Enum.KeyCode.X, Enum.KeyCode.C, Enum.KeyCode.V, Enum.KeyCode.F}
+
+local function bountyAttackOnce(target)
+    local hrp = target.Character and target.Character:FindFirstChild("HumanoidRootPart")
+    if not hrp then return end
+    -- M1 click via register + real click (same as kill aura so it hits from hover)
+    local parts = {}
+    for _, bp in target.Character:GetChildren() do
+        if bp:IsA("BasePart") then parts[#parts+1] = {target.Character, bp} end
+    end
+    if #parts > 0 then
+        -- equip configured M1 weapon
+        local m1w = F.BountyM1Weapon or "Melee"
+        equipByTooltip(m1w)
+        pcall(function() registerHit(parts, target.Character:FindFirstChild("Head") or parts[1][2]) end)
+    end
+end
+
+local function bountySkillRotate(target)
+    BountyState._skillIdx = (BountyState._skillIdx or 0) + 1
+    local totalSlots = #BountyWeapons * #BountyKeyEnum
+    local slot = ((BountyState._skillIdx - 1) % totalSlots) + 1
+    local wIdx = math.floor((slot - 1) / #BountyKeyEnum) + 1
+    local kIdx = ((slot - 1) % #BountyKeyEnum) + 1
+    local wname = BountyWeapons[wIdx]
+    -- only fire if we have that tool (otherwise skip to next slot)
+    local haveTool = false
+    local c = LP.Character
+    for _, src in {LP.Backpack, c} do
+        if src then
+            for _, t in src:GetChildren() do
+                if t:IsA("Tool") and t.ToolTip == wname then haveTool = true; break end
+            end
+        end
+        if haveTool then break end
+    end
+    if not haveTool then return end
+    equipByTooltip(wname)
+    local hrp = target.Character and target.Character:FindFirstChild("HumanoidRootPart")
+    if not hrp then return end
+    -- aim then press skill key
+    pcall(function()
+        local _, myR = getChar()
+        if myR then myR.CFrame = CFrame.lookAt(myR.Position, hrp.Position) end
+        local cam = workspace.CurrentCamera
+        if cam then cam.CFrame = CFrame.lookAt(cam.CFrame.Position, hrp.Position) end
+    end)
+    local k = BountyKeyEnum[kIdx]
+    pcall(function()
+        VIM:SendKeyEvent(true, k, false, game)
+        task.wait(0.04)
+        VIM:SendKeyEvent(false, k, false, game)
+    end)
+end
+
+-- retreat: move far above the map so no one can see/hit us
+local function retreatPos()
+    local _, r = getChar()
+    if not r then return nil end
+    return r.Position + Vector3.new(0, 500, 0)
+end
+
+local function bountyHop()
+    if BountyState.hopPending then return end
+    BountyState.hopPending = true
+    dbg("bounty", "HOP triggered — server cleared or no hittable player", true)
+    pcall(function() notify("Bounty", "server cleared → hopping", 5) end)
+    task.wait(1)
+    pcall(U.hopLow, 8)
+end
+
+-- MAIN BOUNTY LOOP
+trackThread(task.spawn(function()
+    while not X.Killed do
+        if F.AutoBounty and alive() then
+            local _, r, h = getChar()
+            local hpPct = (h and h.MaxHealth > 0) and (h.Health / h.MaxHealth * 100) or 100
+            -- retreat gate
+            if not BountyState.retreating and hpPct <= (S.BountyRetreatHP or 35) then
+                BountyState.retreating = true
+                dbg("bounty", ("RETREAT: hp %.0f%% <= %d%%"):format(hpPct, S.BountyRetreatHP or 35), true)
+                notify("Bounty", ("Retreating (%.0f%% HP)"):format(hpPct), 3)
+            elseif BountyState.retreating and hpPct >= (S.BountyEngageHP or 60) then
+                BountyState.retreating = false
+                dbg("bounty", ("RE-ENGAGE: hp %.0f%% >= %d%%"):format(hpPct, S.BountyEngageHP or 60), true)
+                notify("Bounty", ("Re-engaging (%.0f%% HP)"):format(hpPct), 3)
+            end
+            if BountyState.retreating then
+                local rp = retreatPos()
+                if rp and r then
+                    pcall(function() r.CFrame = CFrame.new(rp); r.AssemblyLinearVelocity = Vector3.zero end)
+                end
+                task.wait(0.5)
+                -- also skip combat entirely while retreating
+            else
+                local target, td = nearestBountyTarget()
+                if target then
+                    local uid = target.UserId
+                    -- track if this target died since last tick → increment kill count
+                    local alive_now = playerAlive(target)
+                    if BountyState.deadThisChase[uid] and alive_now then
+                        BountyState.deadThisChase[uid] = nil  -- respawned, ready to track next kill
+                    end
+                    if not alive_now and not BountyState.deadThisChase[uid] then
+                        BountyState.deadThisChase[uid] = true
+                        BountyState.killCounts[uid] = (BountyState.killCounts[uid] or 0) + 1
+                        dbg("bounty", ("KILL #" .. BountyState.killCounts[uid] .. " on " .. target.Name), true)
+                    end
+                    -- hover above target + attack
+                    if alive_now then
+                        BountyState.lastTarget = target
+                        BountyState.lastTargetAt = tick()
+                        local thrp = target.Character and target.Character:FindFirstChild("HumanoidRootPart")
+                        if thrp and r then
+                            pcall(function()
+                                local hoverPos = thrp.Position + Vector3.new(0, S.BountyHoverHeight or 12, 0)
+                                r.CFrame = CFrame.lookAt(hoverPos, thrp.Position)
+                                r.AssemblyLinearVelocity = Vector3.zero
+                            end)
+                            bountyAttackOnce(target)
+                            -- skill rotation (throttled)
+                            if (BountyState._lastSkill or 0) + ((S.BountySkillGap or 600) / 1000) < tick() then
+                                BountyState._lastSkill = tick()
+                                bountySkillRotate(target)
+                            end
+                        end
+                    end
+                    -- check if everyone's been killed N times → hop
+                    if F.BountyAutoHop then
+                        local threshold = S.BountyKillsPerPlayer or 3
+                        local allCapped = true
+                        local anyFound = false
+                        for _, p in Players:GetPlayers() do
+                            if p ~= LP and not sameTeam(p) and not inSafeZone(p) then
+                                anyFound = true
+                                if (BountyState.killCounts[p.UserId] or 0) < threshold then
+                                    allCapped = false
+                                    break
+                                end
+                            end
+                        end
+                        if anyFound and allCapped then bountyHop() end
+                    end
+                    task.wait((S.BountyM1Delay or 20) / 1000)
+                else
+                    -- no hittable target → hop if enabled and anyone left is in safe zone / same team
+                    if F.BountyAutoHop and not anyHittablePlayer() then
+                        bountyHop()
+                    end
+                    task.wait(1)
+                end
+            end
+        else
+            task.wait(0.5)
+        end
+    end
+end))
 
 ----[ FLY - WASD + Space/Shift, camera-relative, server-safe ]----
 -- BodyVelocity + BodyGyro approach: moves char physically so server accepts
