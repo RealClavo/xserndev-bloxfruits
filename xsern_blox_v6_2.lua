@@ -6631,6 +6631,14 @@ Tabs.Bounty:AddToggle("AutoBounty",{Title="Auto Bounty Farm", Default=false}):On
 Tabs.Bounty:AddDropdown("BountyM1Weapon",{Title="M1s weapon", Values={"Melee","Sword"}, Default="Melee", Multi=false}):OnChanged(function(v) F.BountyM1Weapon=v end); F.BountyM1Weapon="Melee"
 Tabs.Bounty:AddToggle("BountyEnableM1",{Title="Enable continuous M1s (off = only moves/skills)", Default=true}):OnChanged(function(v) F.BountyEnableM1=v end); F.BountyEnableM1=true
 Tabs.Bounty:AddToggle("BountyDeepDbg",{Title="Deep bounty debug (verbose logs — for sharing)", Default=false}):OnChanged(function(v) F.BountyDeepDbg=v end); F.BountyDeepDbg=false
+-- Per-key toggles: which skill keys to press during combat. Default: Z/X/C on,
+-- V/F off (V is often a transform like V4, F is often Fly — you don't want
+-- those firing automatically mid-combat). Toggle them yourself in the UI.
+Tabs.Bounty:AddToggle("BountyUseZ",{Title="Press Z (skill)", Default=true}):OnChanged(function(v) F.BountyUseZ=v end); F.BountyUseZ=true
+Tabs.Bounty:AddToggle("BountyUseX",{Title="Press X (skill)", Default=true}):OnChanged(function(v) F.BountyUseX=v end); F.BountyUseX=true
+Tabs.Bounty:AddToggle("BountyUseC",{Title="Press C (skill)", Default=true}):OnChanged(function(v) F.BountyUseC=v end); F.BountyUseC=true
+Tabs.Bounty:AddToggle("BountyUseV",{Title="Press V (skill — may be transform!)", Default=false}):OnChanged(function(v) F.BountyUseV=v end); F.BountyUseV=false
+Tabs.Bounty:AddToggle("BountyUseF",{Title="Press F (skill — may be fly!)", Default=false}):OnChanged(function(v) F.BountyUseF=v end); F.BountyUseF=false
 
 Tabs.Bounty:AddSlider("BountyHoverHeight",{Title="Hover height above player", Default=20, Min=4, Max=40, Rounding=0}):OnChanged(function(v) S.BountyHoverHeight=v end); S.BountyHoverHeight=20
 Tabs.Bounty:AddSlider("BountyM1Delay",{Title="M1 delay (ms)", Default=20, Min=1, Max=100, Rounding=0}):OnChanged(function(v) S.BountyM1Delay=v end); S.BountyM1Delay=20
@@ -7440,97 +7448,133 @@ local function _bountyMixPhase(target)
     return true
 end
 
+-- SIMPLE M1: uses registerHit (same as Kill Aura). Works at hover distance.
+-- No equip-cycling — attack with whatever weapon is currently held.
 local function bountyAttackOnce(target)
     local tc = target.Character
-    if not tc then BDBG("attackOnce(%s): no char", target.Name); return end
+    if not tc then return end
     local hrp = tc:FindFirstChild("HumanoidRootPart")
-    if not hrp then BDBG("attackOnce(%s): no HRP", target.Name); return end
-    bountyEnsureM1Weapon()
-    local m1w = F.BountyM1Weapon or "Melee"
-    local ok = _rawHitTarget(target)
-    BDBG("attackOnce(%s): M1 weapon=%s rawHit=%s", target.Name, m1w, tostring(ok))
-    if ok then
-        _markHitType(target.UserId, F.BountyM1Weapon or "Melee")
+    if not hrp then return end
+    -- Aim at target (both char + camera) so M1 lands in the right direction.
+    local _, myR = getChar()
+    if myR then
+        pcall(function() myR.CFrame = CFrame.lookAt(myR.Position, hrp.Position) end)
     end
+    local cam = workspace.CurrentCamera
+    if cam then
+        pcall(function() cam.CFrame = CFrame.lookAt(cam.CFrame.Position, hrp.Position) end)
+    end
+    local ok = _rawHitTarget(target)
+    if ok then _markHitType(target.UserId, F.BountyM1Weapon or "Melee") end
 end
 
+-- KEYBOARD CLICKER: picks ONE enabled key (Z/X/C/V/F) per call, aims at target,
+-- presses it. No equip, no weapon cycling — uses whatever the player is holding.
+-- This is what the user asked for: "auto aim + keyboard clicker".
+local SkillKeys = {
+    {flag="BountyUseZ", key=Enum.KeyCode.Z, name="Z"},
+    {flag="BountyUseX", key=Enum.KeyCode.X, name="X"},
+    {flag="BountyUseC", key=Enum.KeyCode.C, name="C"},
+    {flag="BountyUseV", key=Enum.KeyCode.V, name="V"},
+    {flag="BountyUseF", key=Enum.KeyCode.F, name="F"},
+}
 local function bountySkillRotate(target)
-    BountyState._skillIdx = (BountyState._skillIdx or 0) + 1
-    local totalSlots = #BountyWeapons * #BountyKeyEnum
-    local slot = ((BountyState._skillIdx - 1) % totalSlots) + 1
-    local wIdx = math.floor((slot - 1) / #BountyKeyEnum) + 1
-    local kIdx = ((slot - 1) % #BountyKeyEnum) + 1
-    local wname = BountyWeapons[wIdx]
-    -- only fire if we have that tool (otherwise skip to next slot)
-    local haveTool = false
-    local c = LP.Character
-    for _, src in {LP.Backpack, c} do
-        if src then
-            for _, t in src:GetChildren() do
-                if t:IsA("Tool") and t.ToolTip == wname then haveTool = true; break end
-            end
-        end
-        if haveTool then break end
+    -- Build enabled list at call time (toggles may change)
+    local enabled = {}
+    for _, sk in SkillKeys do
+        if F[sk.flag] then enabled[#enabled+1] = sk end
     end
-    if not haveTool then
-        BDBG("skillRotate(%s): slot=%d wname=%s key=%s -> no such tool, skip",
-            target.Name, slot, wname, tostring(BountyKeyEnum[kIdx]))
+    if #enabled == 0 then
+        BDBG("skillClicker: no keys enabled, skip")
         return
     end
-    BDBG("skillRotate(%s): slot=%d wname=%s key=%s -> equip + press",
-        target.Name, slot, wname, tostring(BountyKeyEnum[kIdx]))
-    -- Was the tool already equipped? If yes, no settle wait needed.
-    local c = LP.Character
-    local held = c and c:FindFirstChildOfClass("Tool")
-    local alreadyHeld = held and held.ToolTip == wname
-    equipByTooltip(wname)
-    if not alreadyHeld then
-        -- BF needs a moment after equip before skill-keys register on the new
-        -- tool. 20ms was too short — skills fired against the previous tool or
-        -- got eaten entirely. 150ms gives Backpack->Character replication time.
-        task.wait(0.15)
-    end
+    -- Rotate through enabled keys
+    BountyState._skillIdx = ((BountyState._skillIdx or 0) % #enabled) + 1
+    local pick = enabled[BountyState._skillIdx]
     local hrp = target.Character and target.Character:FindFirstChild("HumanoidRootPart")
     if not hrp then
-        BDBG("skillRotate(%s): target HRP nil -> abort press", target.Name)
+        BDBG("skillClicker(%s): target HRP nil -> abort", target.Name)
         return
     end
-    -- HARD AIM: char + camera + mouse direction toward enemy before press.
-    local function aim()
-        local _, myR = getChar()
-        if myR then
-            pcall(function() myR.CFrame = CFrame.lookAt(myR.Position, hrp.Position) end)
-            pcall(function() myR.AssemblyLinearVelocity = Vector3.zero end)
-        end
-        local cam = workspace.CurrentCamera
-        if cam then
-            pcall(function()
-                cam.CFrame = CFrame.lookAt(cam.CFrame.Position, hrp.Position)
-            end)
-        end
-    end
-    aim()
-    task.wait(0.05)
-    aim()
-    local k = BountyKeyEnum[kIdx]
+    -- Aim at enemy: rotate char + camera. Chars without a solid aim end up
+    -- firing skills forward (nothing in the way) which hits air.
+    local _, myR = getChar()
+    if myR then pcall(function() myR.CFrame = CFrame.lookAt(myR.Position, hrp.Position) end) end
+    local cam = workspace.CurrentCamera
+    if cam then pcall(function() cam.CFrame = CFrame.lookAt(cam.CFrame.Position, hrp.Position) end) end
+    task.wait(0.04)
+    -- Re-aim (target drift during the delay)
+    if myR then pcall(function() myR.CFrame = CFrame.lookAt(myR.Position, hrp.Position) end) end
+    if cam then pcall(function() cam.CFrame = CFrame.lookAt(cam.CFrame.Position, hrp.Position) end) end
+    BDBG("skillClicker(%s): press %s", target.Name, pick.name)
     pcall(function()
-        -- Longer hold (120ms) — many BF skills poll key state on their own
-        -- frame; a 50ms press can land between frames and miss.
-        VIM:SendKeyEvent(true, k, false, game)
+        VIM:SendKeyEvent(true, pick.key, false, game)
         task.wait(0.12)
-        VIM:SendKeyEvent(false, k, false, game)
+        VIM:SendKeyEvent(false, pick.key, false, game)
     end)
-    -- Credit this weapon type to the target's hit-mix. A skill press fires a
-    -- move from that weapon; even if we can't observe damage server-side, if
-    -- the skill reached the target the type is registered. Worst case (skill
-    -- missed) the mix phase still enforces the diversity requirement.
-    _markHitType(target.UserId, wname)
+    _markHitType(target.UserId, pick.name)
 end
 
--- retreat: move to a FIXED altitude above current XZ. Using current Y + 500
--- caused oscillation: if gravity pulled us down between tween re-issues, the
--- NEXT target would also be lower, and we'd stutter. Lock onto a stored anchor
--- the first time retreat starts, then stay there.
+-- PHYSICS HOVER via BodyVelocity + BodyGyro.
+-- Earlier versions used `h.PlatformStand = true` + TweenService. That broke
+-- EVERYTHING: PlatformStand puts the humanoid in ragdoll state, which BF reads
+-- as "player is inactive" and silently rejects every skill, M1, haki toggle,
+-- V3, V4, sky jump, and portal access server-side. The character looked fine
+-- client-side but was dead weight to the server. Pure BodyVelocity hover keeps
+-- the humanoid in normal state, so every BF system keeps working.
+local HOVER_BV_NAME = "xSernBountyHover_BV"
+local HOVER_BG_NAME = "xSernBountyHover_BG"
+local function _bountyHoverTo(hoverPos, lookAtPos)
+    local _, r, h = getChar()
+    if not r then return end
+    -- Ensure PlatformStand is OFF — defensive against other code paths.
+    if h then pcall(function() h.PlatformStand = false end) end
+    local bv = r:FindFirstChild(HOVER_BV_NAME)
+    if not bv then
+        bv = Instance.new("BodyVelocity")
+        bv.Name = HOVER_BV_NAME
+        bv.MaxForce = Vector3.new(1e9, 1e9, 1e9)
+        bv.P = 1250
+        bv.Parent = r
+    end
+    local bg = r:FindFirstChild(HOVER_BG_NAME)
+    if not bg then
+        bg = Instance.new("BodyGyro")
+        bg.Name = HOVER_BG_NAME
+        bg.MaxTorque = Vector3.new(1e9, 1e9, 1e9)
+        bg.P = 1e4
+        bg.D = 500
+        bg.Parent = r
+    end
+    local diff = hoverPos - r.Position
+    local dist = diff.Magnitude
+    local maxSpeed = S.TweenSpeed or 170
+    if dist > 0.01 then
+        local desired = diff * 6   -- aggressive: cover dist in ~0.17s
+        if desired.Magnitude > maxSpeed then
+            desired = desired.Unit * maxSpeed
+        end
+        bv.Velocity = desired
+    else
+        bv.Velocity = Vector3.zero
+    end
+    if lookAtPos then
+        bg.CFrame = CFrame.lookAt(r.Position, lookAtPos)
+    end
+end
+local function _bountyHoverStop()
+    local _, r, h = getChar()
+    if r then
+        for _, d in r:GetChildren() do
+            if d.Name == HOVER_BV_NAME or d.Name == HOVER_BG_NAME then
+                pcall(function() d:Destroy() end)
+            end
+        end
+    end
+    if h then pcall(function() h.PlatformStand = false end) end
+end
+BountyState._hoverStop = _bountyHoverStop  -- expose for external cleanup
+-- retreat anchor (unchanged logic)
 local function retreatPos()
     local _, r = getChar()
     if not r then return nil end
@@ -7564,20 +7608,24 @@ end
 trackThread(task.spawn(function()
     local wasEnabled = false
     while not X.Killed do
-        -- toggle-off cleanup: reset transient state + STOP any in-flight tween when user disables bounty mid-run
+        -- FULL CLEANUP when user disables bounty: tear down hover physics, reset
+        -- every piece of state. Otherwise leftover BodyVelocity/BodyGyro or stale
+        -- state keeps interfering with the user's manual play (that was the
+        -- "everything feels like level 1" bug).
         if not F.AutoBounty and wasEnabled then
             wasEnabled = false
             BountyState.retreating = false
             BountyState.hopPending = false
             BountyState._retreatTPAt = 0
+            BountyState._retreatAnchor = nil
             BountyState._stuckSample = nil
             BountyState.lastTarget = nil
+            BountyState.lastTargetAt = 0
             BountyState.chase = {}
+            BountyState._lastTweenTo = nil
             pcall(stopTween)
-            -- release PlatformStand so char walks normally again
-            local _, _, hc = getChar()
-            if hc then pcall(function() hc.PlatformStand = false end) end
-            dbg("bounty", "disabled -> tween + hover released", true)
+            pcall(_bountyHoverStop)  -- destroys BV + BG + unsets PlatformStand
+            dbg("bounty", "disabled -> hover physics removed, char fully released", true)
         end
         if F.AutoBounty and alive() then
             wasEnabled = true
@@ -7606,26 +7654,11 @@ trackThread(task.spawn(function()
                 notify("Bounty", ("Re-engaging (%.0f%% HP)"):format(hpPct), 3)
             end
             if BountyState.retreating then
-                if h then pcall(function() h.PlatformStand = true end) end
+                -- Use BodyVelocity hover (NO PlatformStand) so BF skills /
+                -- haki / V3 / V4 keep working even during retreat.
                 local rp = retreatPos()
                 if r and rp then
-                    local up = (r.Position - rp).Magnitude
-                    -- Only issue a new tween if we're actually below the anchor
-                    -- AND no tween fired recently (10s cooldown). Prevents the
-                    -- "tween every 3s → stutter" oscillation the user reported.
-                    if up > 30 and tick() - (BountyState._retreatTPAt or 0) > 10 then
-                        BountyState._retreatTPAt = tick()
-                        BDBG("retreat: tween -> (%.0f,%.0f,%.0f) speed=%d (up=%.0f)",
-                            rp.X, rp.Y, rp.Z, S.TweenSpeed or 170, up)
-                        pcall(function() tween(rp, S.TweenSpeed or 170, 0) end)
-                    end
-                    -- Clamp velocity only when at the anchor so gravity doesn't
-                    -- pull us down between retries.
-                    if up <= 30 then
-                        pcall(function() r.AssemblyLinearVelocity = Vector3.zero end)
-                        pcall(function() r.AssemblyAngularVelocity = Vector3.zero end)
-                        pcall(stopTween)
-                    end
+                    _bountyHoverTo(rp, nil)
                 end
                 task.wait(1)
             else
@@ -7677,41 +7710,12 @@ trackThread(task.spawn(function()
                         if anchorPos and r then
                             local hoverPos = anchorPos + Vector3.new(0, S.BountyHoverHeight or 20, 0)
                             local toHover = (r.Position - hoverPos).Magnitude
-                            -- WIDER inPosition threshold (was 10, now 25). With
-                            -- 10 we almost never reach attack-gate because the
-                            -- tween settles ~15-25 studs from the exact hover
-                            -- point and the target is also drifting.
                             local inPosition = toHover <= 25
-                            BDBG("hover: toHover=%.1f inPos=%s (height=%d)",
-                                toHover, tostring(inPosition), S.BountyHoverHeight or 20)
-                            -- CRITICAL FIX: do NOT clamp AssemblyLinearVelocity
-                            -- every tick — that KILLS the tween because TweenService
-                            -- moves CFrame while physics velocity stays zero,
-                            -- producing jerky micro-steps the server rejects.
-                            -- Clamp only when we're close enough that momentum
-                            -- would overshoot the target (inPosition).
-                            if h then pcall(function() h.PlatformStand = true end) end
-                            if inPosition then
-                                pcall(function() r.AssemblyLinearVelocity = Vector3.zero end)
-                                pcall(function() r.AssemblyAngularVelocity = Vector3.zero end)
-                                pcall(stopTween)
-                                pcall(function()
-                                    r.CFrame = CFrame.lookAt(r.Position, thrp and thrp.Position or anchorPos)
-                                end)
-                            else
-                                -- Only RE-ISSUE a tween when the target moved
-                                -- significantly since the last one (>20 studs).
-                                -- Spamming a new tween every tick (15x/sec) resets
-                                -- the lerp from scratch and the char can never
-                                -- get there. BF also throttles position updates.
-                                local last = BountyState._lastTweenTo
-                                if not last or (last - hoverPos).Magnitude > 20 then
-                                    BountyState._lastTweenTo = hoverPos
-                                    BDBG("hover: tween -> (%.0f,%.0f,%.0f) speed=%d",
-                                        hoverPos.X, hoverPos.Y, hoverPos.Z, tweenSpeed)
-                                    pcall(function() tween(hoverPos, tweenSpeed, 0) end)
-                                end
-                            end
+                            BDBG("hover: toHover=%.1f inPos=%s",
+                                toHover, tostring(inPosition))
+                            -- Drive the char via BodyVelocity + BodyGyro.
+                            -- NO PlatformStand, NO velocity clamp, NO TweenService.
+                            _bountyHoverTo(hoverPos, thrp and thrp.Position or anchorPos)
                             if inPosition and thrp then
                                 local lpSZ = lpInSafeZone()
                                 local tgtSZ = inSafeZone(target)
@@ -7720,10 +7724,7 @@ trackThread(task.spawn(function()
                                     tostring(tgtSZ), tostring(F.BountyEnableM1 ~= false))
                                 if lpSZ then
                                     BDBG("ATTACK SUPPRESSED: LP in safe zone -> releasing char")
-                                    -- Char UNLOCK: release hover state so user (or BF itself)
-                                    -- can move freely while in safe zone.
-                                    pcall(stopTween)
-                                    if h then pcall(function() h.PlatformStand = false end) end
+                                    pcall(_bountyHoverStop)
                                     if (BountyState._szLog or 0) + 5 < tick() then
                                         BountyState._szLog = tick()
                                         dbg("bounty", "LP in safe zone — attacks suppressed", true)
@@ -7782,12 +7783,10 @@ trackThread(task.spawn(function()
                             bountyHop()
                         end
                     end
-                    -- Loop throttle: min 150ms between target-scan iterations
-                    -- regardless of M1 delay setting. Running the full scan 50x/s
-                    -- destroyed FPS. M1 delay is the cadence for ATTACK registerHit
-                    -- calls, not for the scanner loop.
-                    local wait_s = math.max(0.15, (S.BountyM1Delay or 20) / 1000)
-                    task.wait(wait_s)
+                    -- Scanner loop throttle: 500ms. Target picking doesn't need
+                    -- to run 15x/sec and doing so was destroying FPS. M1 clicker
+                    -- runs in its own task.spawn below at S.BountyM1Delay cadence.
+                    task.wait(0.5)
                 else
                     local any = anyHittablePlayer()
                     local lpSZ = lpInSafeZone()
@@ -7799,16 +7798,10 @@ trackThread(task.spawn(function()
                     -- `(not any or lpSZ)` which spammed hops the moment we
                     -- touched a safe-zone edge, locking bounty for 60s per hop.
                     if F.BountyAutoHop and not any then bountyHop() end
-                    -- CHAR UNLOCK while no attack target is being pursued: release
-                    -- PlatformStand + any lingering attack-tween + velocity clamp.
-                    -- Otherwise the user (or the game's own skills) can't control
-                    -- the char. This was the "character vast zodra ik een Z move
-                    -- doe" bug — bounty's hover state was still clamping movement.
-                    local _, myR, myH = getChar()
-                    if myR then
-                        pcall(stopTween)
-                        if myH then pcall(function() myH.PlatformStand = false end) end
-                    end
+                    -- FULL HOVER RELEASE while idle: tear down BodyVelocity/BodyGyro
+                    -- so manual play works. User's complaint: "na bounty voelt
+                    -- alles als level 1" — this is the fix.
+                    pcall(_bountyHoverStop)
                     task.wait(1)
                 end
             end
