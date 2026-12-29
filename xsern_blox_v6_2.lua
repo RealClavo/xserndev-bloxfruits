@@ -6683,15 +6683,52 @@ local function playerAlive(p)
     local r = c:FindFirstChild("HumanoidRootPart")
     return h ~= nil and r ~= nil and h.Health > 0
 end
+-- VERIFIED via workspace_tree dump: workspace.SafeZones.* Part hitboxes.
+-- A char is in a safe zone when the HRP is inside ANY SafeZones child Part,
+-- OR the character has an active ForceField.
+local function _getSafeZoneParts()
+    local sz = workspace:FindFirstChild("SafeZones")
+    if not sz then return {} end
+    local out = {}
+    for _, d in sz:GetDescendants() do
+        if d:IsA("BasePart") then out[#out+1] = d end
+    end
+    return out
+end
+local function posInSafeZone(pos)
+    if not pos then return false end
+    for _, part in _getSafeZoneParts() do
+        -- axis-aligned OBB test via part CFrame + Size
+        local local_p = part.CFrame:PointToObjectSpace(pos)
+        local hs = part.Size * 0.5
+        if math.abs(local_p.X) <= hs.X and math.abs(local_p.Y) <= hs.Y and math.abs(local_p.Z) <= hs.Z then
+            return true
+        end
+    end
+    return false
+end
 local function inSafeZone(p)
-    -- Blox Fruits sets ForceField on spawn / safe zones
     local c = p.Character
     if not c then return false end
-    return c:FindFirstChildOfClass("ForceField") ~= nil
+    if c:FindFirstChildOfClass("ForceField") then return true end
+    local hrp = c:FindFirstChild("HumanoidRootPart")
+    if hrp and posInSafeZone(hrp.Position) then return true end
+    return false
+end
+-- LP's own safe-zone check — blocks ALL attacks when we're in a safe zone
+-- (server would reject anyway + spam "Cannot attack players in a Safe Zone!")
+local function lpInSafeZone()
+    local c = LP.Character
+    if not c then return false end
+    if c:FindFirstChildOfClass("ForceField") then return true end
+    local hrp = c:FindFirstChild("HumanoidRootPart")
+    return hrp and posInSafeZone(hrp.Position) or false
 end
 local function nearestBountyTarget()
     local myHrp = LP.Character and LP.Character:FindFirstChild("HumanoidRootPart")
     if not myHrp then return nil end
+    -- never pick a target while LP is in a safe zone (no attacks possible)
+    if lpInSafeZone() then return nil end
     local best, bd
     for _, p in Players:GetPlayers() do
         if p ~= LP and playerAlive(p) and not teamExcludes(p) and not inSafeZone(p) then
@@ -6816,7 +6853,10 @@ trackThread(task.spawn(function()
             BountyState.hopPending = false
             BountyState._retreatTPAt = 0
             pcall(stopTween)
-            dbg("bounty", "disabled → tween stopped", true)
+            -- release PlatformStand so char walks normally again
+            local _, _, hc = getChar()
+            if hc then pcall(function() hc.PlatformStand = false end) end
+            dbg("bounty", "disabled -> tween + hover released", true)
         end
         if F.AutoBounty and alive() then
             wasEnabled = true
@@ -6834,7 +6874,11 @@ trackThread(task.spawn(function()
                 notify("Bounty", ("Re-engaging (%.0f%% HP)"):format(hpPct), 3)
             end
             if BountyState.retreating then
-                -- tween up to the retreat position (not teleport) once per 3s
+                -- platform-stand so gravity won't fight the tween (char would fall otherwise)
+                if h then pcall(function() h.PlatformStand = true end) end
+                if r then
+                    pcall(function() r.AssemblyLinearVelocity = Vector3.zero end)
+                end
                 if r and tick() - (BountyState._retreatTPAt or 0) > 3 then
                     BountyState._retreatTPAt = tick()
                     local rp = retreatPos()
@@ -6862,31 +6906,46 @@ trackThread(task.spawn(function()
                         if thrp and r then
                             local hoverPos = thrp.Position + Vector3.new(0, S.BountyHoverHeight or 20, 0)
                             local toHover = (r.Position - hoverPos).Magnitude
-                            -- TWEEN to the hover point (NOT teleport). Only re-tween when we're
-                            -- more than 8 studs away from the ideal hover pos, so the tween keeps
-                            -- running smoothly instead of restarting every tick.
-                            local inPosition = toHover <= 10  -- true when we've arrived above the player
+                            local inPosition = toHover <= 10
+                            -- KEEP CHAR AFLOAT during tween + hover so gravity can't pull us to the floor
+                            -- (the TweenService tween on HRP CFrame doesn't suppress gravity; without this
+                            -- the char falls between tween frames.)
+                            if h then
+                                pcall(function() h.PlatformStand = true end)
+                            end
+                            pcall(function() r.AssemblyLinearVelocity = Vector3.zero end)
+                            pcall(function() r.AssemblyAngularVelocity = Vector3.zero end)
                             if not inPosition then
                                 tween(hoverPos, S.TweenSpeed or 170, 0)
                             else
-                                -- within hover distance: stop any lingering tween, lock in place facing target
                                 pcall(stopTween)
                                 pcall(function()
                                     r.CFrame = CFrame.lookAt(r.Position, thrp.Position)
-                                    r.AssemblyLinearVelocity = Vector3.zero
                                 end)
                             end
-                            -- ATTACK ONLY when we're actually hovering above the player (NOT while tweening there)
+                            -- ATTACK ONLY when in position AND we're not in a safe zone AND target not in one
                             if inPosition then
-                                -- always face target + aim camera at target so moves go toward enemy, never forward
-                                local cam = workspace.CurrentCamera
-                                pcall(function()
-                                    if cam then cam.CFrame = CFrame.lookAt(cam.CFrame.Position, thrp.Position) end
-                                end)
-                                bountyAttackOnce(target)
-                                if (BountyState._lastSkill or 0) + ((S.BountySkillGap or 1500) / 1000) < tick() then
-                                    BountyState._lastSkill = tick()
-                                    bountySkillRotate(target)
+                                if lpInSafeZone() then
+                                    -- disengage: we're in safe zone → don't attack, just hover and wait
+                                    if (BountyState._szLog or 0) + 5 < tick() then
+                                        BountyState._szLog = tick()
+                                        dbg("bounty", "LP in safe zone — attacks suppressed", true)
+                                    end
+                                elseif inSafeZone(target) then
+                                    if (BountyState._szLog or 0) + 5 < tick() then
+                                        BountyState._szLog = tick()
+                                        dbg("bounty", "target entered safe zone — picking next", true)
+                                    end
+                                else
+                                    local cam = workspace.CurrentCamera
+                                    pcall(function()
+                                        if cam then cam.CFrame = CFrame.lookAt(cam.CFrame.Position, thrp.Position) end
+                                    end)
+                                    bountyAttackOnce(target)
+                                    if (BountyState._lastSkill or 0) + ((S.BountySkillGap or 1500) / 1000) < tick() then
+                                        BountyState._lastSkill = tick()
+                                        bountySkillRotate(target)
+                                    end
                                 end
                             end
                         end
@@ -6908,8 +6967,8 @@ trackThread(task.spawn(function()
                     end
                     task.wait((S.BountyM1Delay or 20) / 1000)
                 else
-                    -- no hittable target → hop if enabled and nobody left to hit
-                    if F.BountyAutoHop and not anyHittablePlayer() then
+                    -- no hittable target → hop if enabled and (nobody left OR LP stuck in safe zone)
+                    if F.BountyAutoHop and (not anyHittablePlayer() or lpInSafeZone()) then
                         bountyHop()
                     end
                     task.wait(1)
