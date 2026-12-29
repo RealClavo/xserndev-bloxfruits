@@ -6748,6 +6748,7 @@ local function _refreshSafeZoneCache()
     _safeZoneCache.parts = {}
     _safeZoneCache.at = tick()
     _safeZoneCache.invalidated = false
+    -- 1) Try known paths first (fast)
     local rootNames = {"SafeZones", "_WorldOrigin.SafeZones", "Map.SafeZones"}
     local roots = {
         workspace:FindFirstChild("SafeZones"),
@@ -6766,6 +6767,27 @@ local function _refreshSafeZoneCache()
         else
             BDBG("SZ cache: %s -> MISSING", rootNames[i])
         end
+    end
+    -- 2) FALLBACK: if nothing found, scan the whole workspace for any BasePart
+    -- whose name or ancestor name matches "safezone" (case-insensitive). BF has
+    -- moved these parts around between updates; this catches new locations.
+    if #_safeZoneCache.parts == 0 then
+        BDBG("SZ cache: known paths empty, scanning workspace by name")
+        local scanned = 0
+        for _, d in workspace:GetDescendants() do
+            scanned = scanned + 1
+            if scanned > 50000 then break end  -- safety: don't scan forever
+            if d:IsA("BasePart") then
+                local parent = d.Parent
+                local hit = (d.Name:lower():find("safezone") ~= nil)
+                           or (parent and parent.Name:lower():find("safezone") ~= nil)
+                if hit then
+                    table.insert(_safeZoneCache.parts, d)
+                end
+            end
+        end
+        BDBG("SZ cache: fallback scan found %d parts (scanned %d objects)",
+            #_safeZoneCache.parts, scanned)
     end
     BDBG("SZ cache REFRESH complete: %d parts total", #_safeZoneCache.parts)
 end
@@ -6902,13 +6924,46 @@ local function _pgSafeZoneBannerVisible()
     end
     return false
 end
+-- Additional banner check: BF shows "Died Recently - PvP disabled" for a few
+-- seconds after respawn. During that window attacks will be rejected and the
+-- char can't move properly, so we must pause bounty like we would in a SZ.
+local function _pgDiedRecentlyBannerVisible()
+    local pg = LP:FindFirstChildOfClass("PlayerGui")
+    if not pg then return false end
+    for _, gui in pg:GetDescendants() do
+        if gui:IsA("TextLabel") or gui:IsA("TextButton") then
+            local txt = (gui.Text or ""):lower()
+            if txt:find("died recently") and txt:find("pvp") then
+                local labelShown = gui.Visible
+                    and (gui.TextTransparency or 0) < 1
+                    and gui.AbsoluteSize.X > 0 and gui.AbsoluteSize.Y > 0
+                if labelShown then
+                    local vis = true
+                    local walker = gui.Parent
+                    while walker and walker ~= pg do
+                        if walker:IsA("GuiObject") and walker.Visible == false then vis=false; break end
+                        if walker:IsA("ScreenGui") and walker.Enabled == false then vis=false; break end
+                        if walker:IsA("LayerCollector") and walker.Enabled == false then vis=false; break end
+                        walker = walker.Parent
+                    end
+                    if vis then return true end
+                end
+            end
+        end
+    end
+    return false
+end
 -- LP's own safe-zone check — blocks ALL attacks when we're in a safe zone
 -- (server would reject anyway + spam "Cannot attack players in a Safe Zone!")
 local function lpInSafeZone()
     local c = LP.Character
     if not c then BDBG("lpInSafeZone: LP.Character nil"); return false end
     if c:FindFirstChildOfClass("ForceField") then
-        BDBG("lpInSafeZone: ForceField -> true")
+        BDBG("lpInSafeZone: ForceField -> true (spawn immunity)")
+        return true
+    end
+    if _pgDiedRecentlyBannerVisible() then
+        BDBG("lpInSafeZone: Died Recently banner -> true (post-respawn)")
         return true
     end
     if _pgSafeZoneBannerVisible() then
@@ -6920,8 +6975,18 @@ local function lpInSafeZone()
     return false
 end
 -- invalidate the safezone cache on map change (travel between seas)
-trackConn(LP.CharacterAdded:Connect(function()
+-- AND reset bounty hover state on respawn so a fresh char doesn't inherit
+-- old PlatformStand / stuck-sample from the dead body.
+trackConn(LP.CharacterAdded:Connect(function(c)
     _safeZoneCache.invalidated = true
+    BountyState._stuckSample = nil
+    BountyState.lastTarget = nil   -- force re-pick after respawn
+    -- The new character spawns with PlatformStand=false; don't let a stale
+    -- true value leak in during the first ticks. The loop will set it again
+    -- when it actually starts hovering.
+    task.wait(0.3)
+    local h = c:FindFirstChildOfClass("Humanoid")
+    if h then pcall(function() h.PlatformStand = false end) end
 end))
 -- BF character streaming: players outside ~500 studs have p.Character == nil
 -- locally. Fall back to CommF_:InvokeServer("GetPlayerLocation", name) which
@@ -7159,12 +7224,14 @@ local function nearestBountyTarget()
                     skipped[#skipped+1] = p.Name .. "(safe)"
                     BDBG("  [SKIP] %s: in safe zone at (%.0f,%.0f,%.0f)",
                         p.Name, pos.X, pos.Y, pos.Z)
-                elseif math.abs(pos.Y - myPos.Y) > 150 then
-                    -- Different sea layer. Sea 1 is at Y≈36, Sea 2 Y≈2000, Sea 3 Y≈400.
-                    -- A player 150+ studs off your Y almost certainly lives in another sea.
+                elseif pos.Y < -1000 or pos.Y > 3000 then
+                    -- ABSOLUTE sea-band check, not relative to our own Y
+                    -- (we could be hovering 200+ studs above the map).
+                    -- Sea 1 ≈ Y 0-100, Sea 3 ≈ Y 300-700, Sea 2 ≈ Y -5000.
+                    -- Anything below -1000 or above 3000 is definitely out of reach.
                     skipped[#skipped+1] = p.Name .. "(other-sea)"
-                    BDBG("  [SKIP] %s: other sea (pos.Y=%.0f vs myY=%.0f)",
-                        p.Name, pos.Y, myPos.Y)
+                    BDBG("  [SKIP] %s: other sea (pos.Y=%.0f absolute band)",
+                        p.Name, pos.Y)
                 else
                     local d = (pos - myPos).Magnitude
                     BDBG("  [CAND] %s: d=%.0f studs (%s)",
@@ -7471,6 +7538,9 @@ trackThread(task.spawn(function()
             BountyState.retreating = false
             BountyState.hopPending = false
             BountyState._retreatTPAt = 0
+            BountyState._stuckSample = nil
+            BountyState.lastTarget = nil
+            BountyState.chase = {}
             pcall(stopTween)
             -- release PlatformStand so char walks normally again
             local _, _, hc = getChar()
@@ -7571,15 +7641,44 @@ trackThread(task.spawn(function()
                             local hoverPos = anchorPos + Vector3.new(0, S.BountyHoverHeight or 20, 0)
                             local toHover = (r.Position - hoverPos).Magnitude
                             local inPosition = toHover <= 10
-                            BDBG("hover: toHover=%.1f studs inPosition=%s (hoverHeight=%d)",
-                                toHover, tostring(inPosition), S.BountyHoverHeight or 20)
+                            BDBG("hover: toHover=%.1f studs inPosition=%s (hoverHeight=%d) myPos=(%.0f,%.0f,%.0f)",
+                                toHover, tostring(inPosition), S.BountyHoverHeight or 20,
+                                r.Position.X, r.Position.Y, r.Position.Z)
+                            -- STUCK DETECTION: track our own displacement across ticks.
+                            -- If we barely move (< 5 studs over 2s) while toHover is big,
+                            -- something is clamping us — PlatformStand+zero-velocity
+                            -- combined with a failed tween, or BF recovering position.
+                            -- Recovery: temporarily release PlatformStand, clear velocity,
+                            -- re-issue tween.
+                            local now = tick()
+                            if not BountyState._stuckSample or now - BountyState._stuckSample.at > 2 then
+                                if BountyState._stuckSample and not inPosition then
+                                    local moved = (r.Position - BountyState._stuckSample.pos).Magnitude
+                                    if moved < 5 and BountyState._stuckSample.toHover > 50 then
+                                        BDBG("STUCK DETECTED: moved %.1f studs in 2s while toHover=%.0f -> RECOVERY",
+                                            moved, BountyState._stuckSample.toHover)
+                                        pcall(stopTween)
+                                        if h then pcall(function() h.PlatformStand = false end) end
+                                        pcall(function() r.AssemblyLinearVelocity = Vector3.zero end)
+                                        task.wait(0.2)  -- let physics settle
+                                        if h then pcall(function() h.PlatformStand = true end) end
+                                    end
+                                end
+                                BountyState._stuckSample = {at = now, pos = r.Position, toHover = toHover}
+                            end
                             if h then pcall(function() h.PlatformStand = true end) end
                             pcall(function() r.AssemblyLinearVelocity = Vector3.zero end)
                             pcall(function() r.AssemblyAngularVelocity = Vector3.zero end)
                             if not inPosition then
-                                BDBG("hover: tween -> (%.0f,%.0f,%.0f) speed=%d",
-                                    hoverPos.X, hoverPos.Y, hoverPos.Z, tweenSpeed)
-                                tween(hoverPos, tweenSpeed, 0)
+                                BDBG("hover: tween -> (%.0f,%.0f,%.0f) speed=%d (from %.0f,%.0f,%.0f)",
+                                    hoverPos.X, hoverPos.Y, hoverPos.Z, tweenSpeed,
+                                    r.Position.X, r.Position.Y, r.Position.Z)
+                                local tweenOk, tweenErr = pcall(function()
+                                    tween(hoverPos, tweenSpeed, 0)
+                                end)
+                                if not tweenOk then
+                                    BDBG("hover: tween call FAILED: %s", tostring(tweenErr))
+                                end
                             else
                                 pcall(stopTween)
                                 pcall(function()
