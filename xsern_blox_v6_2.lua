@@ -3623,6 +3623,28 @@ task.spawn(function()
                         if h then pcall(function() h.Sit = false; h.Jump = true end) end
                         task.wait(0.4)
                         X._abandoned[b] = true  -- from now on myBoat() ignores the wreck
+                        -- RESET THE CHARACTER instead of flying back (user request): respawn, then buy the new boat.
+                        -- UNVERIFIED: that the game accepts a client-side reset (Health = 0 on our own humanoid, which
+                        -- the client owns). If no respawn comes within 4 s we log it and fall back to the old travel.
+                        if F.AutoSeaEvent then
+                            local oldChar = LP.Character
+                            local hum = oldChar and oldChar:FindFirstChildOfClass("Humanoid")
+                            local respawned = false
+                            if hum then
+                                dbg("boatreset", "resetting character (respawn, then new boat)", true)
+                                pcall(function() hum.Health = 0 end)
+                                local t1 = tick()
+                                while tick() - t1 < 4 and LP.Character == oldChar and hum.Health > 0 do task.wait(0.1) end
+                                if hum.Health <= 0 or LP.Character ~= oldChar then
+                                    local t2 = tick()
+                                    while tick() - t2 < 15 and (LP.Character == oldChar or not (LP.Character and LP.Character:FindFirstChild("HumanoidRootPart"))) do task.wait(0.2) end
+                                    respawned = LP.Character ~= oldChar
+                                    task.wait(1.5)
+                                end
+                            end
+                            dbg("boatreset", respawned and "respawned - buying the new boat from the spawn point"
+                                or "character reset NOT possible (game blocked Health=0) - travelling to the dealer instead", true)
+                        end
                         buyBoat(F.BoatType or "Guardian")
                         local nb = myBoat()
                         local t0 = tick()
