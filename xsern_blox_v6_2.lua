@@ -6683,26 +6683,53 @@ local function playerAlive(p)
     local r = c:FindFirstChild("HumanoidRootPart")
     return h ~= nil and r ~= nil and h.Health > 0
 end
--- VERIFIED via workspace_tree dump: workspace.SafeZones.* Part hitboxes.
--- A char is in a safe zone when the HRP is inside ANY SafeZones child Part,
--- OR the character has an active ForceField.
-local function _getSafeZoneParts()
-    local sz = workspace:FindFirstChild("SafeZones")
-    if not sz then return {} end
-    local out = {}
-    for _, d in sz:GetDescendants() do
-        if d:IsA("BasePart") then out[#out+1] = d end
+-- VERIFIED via workspace_tree dump: Blox Fruits safe zones live at
+-- workspace._WorldOrigin.SafeZones.Safezone (Part). 8 instances in Sea 3.
+-- Fallback paths: workspace.SafeZones, workspace.Map.SafeZones.
+-- A char is in a safe zone when HRP is inside ANY safezone part OR has ForceField.
+-- Cached: scanning descendants every tick is wasteful; refresh once per 10s or when map changes.
+local _safeZoneCache = {parts = {}, at = 0, invalidated = true}
+local function _refreshSafeZoneCache()
+    _safeZoneCache.parts = {}
+    _safeZoneCache.at = tick()
+    _safeZoneCache.invalidated = false
+    local roots = {
+        workspace:FindFirstChild("SafeZones"),
+        workspace:FindFirstChild("_WorldOrigin") and workspace._WorldOrigin:FindFirstChild("SafeZones"),
+        workspace:FindFirstChild("Map") and workspace.Map:FindFirstChild("SafeZones"),
+    }
+    for _, root in ipairs(roots) do
+        if root then
+            for _, d in root:GetDescendants() do
+                if d:IsA("BasePart") then
+                    table.insert(_safeZoneCache.parts, d)
+                end
+            end
+        end
     end
-    return out
 end
+local function _getSafeZoneParts()
+    if _safeZoneCache.invalidated or (tick() - _safeZoneCache.at > 10) then
+        _refreshSafeZoneCache()
+    end
+    return _safeZoneCache.parts
+end
+-- Safezone parts are typically a flat disk/plate on the ground, so the HRP sits
+-- ABOVE the part's Y extent even when in the zone. Treat each part as a VERTICAL
+-- COLUMN: match the X/Z OBB footprint, ignore Y entirely. Also add a small
+-- outer margin because the server-side radius is slightly larger than the mesh.
+local SZ_MARGIN = 6
 local function posInSafeZone(pos)
     if not pos then return false end
     for _, part in _getSafeZoneParts() do
-        -- axis-aligned OBB test via part CFrame + Size
-        local local_p = part.CFrame:PointToObjectSpace(pos)
-        local hs = part.Size * 0.5
-        if math.abs(local_p.X) <= hs.X and math.abs(local_p.Y) <= hs.Y and math.abs(local_p.Z) <= hs.Z then
-            return true
+        if part.Parent then
+            local ok, local_p = pcall(function() return part.CFrame:PointToObjectSpace(pos) end)
+            if ok then
+                local hs = part.Size * 0.5
+                if math.abs(local_p.X) <= hs.X + SZ_MARGIN and math.abs(local_p.Z) <= hs.Z + SZ_MARGIN then
+                    return true
+                end
+            end
         end
     end
     return false
@@ -6715,29 +6742,65 @@ local function inSafeZone(p)
     if hrp and posInSafeZone(hrp.Position) then return true end
     return false
 end
+-- Secondary signal: the "Safe Zone - PvP disabled" banner exists in PlayerGui
+-- when the character is inside a safe zone. If we can find ANY visible UI
+-- containing those exact words, it's a safe zone.
+local function _pgSafeZoneBannerVisible()
+    local pg = LP:FindFirstChildOfClass("PlayerGui")
+    if not pg then return false end
+    for _, gui in pg:GetDescendants() do
+        if gui:IsA("TextLabel") or gui:IsA("TextButton") then
+            local txt = gui.Text or ""
+            if txt:find("Safe Zone") and txt:find("PvP") then
+                -- walk up and verify it's actually visible
+                local vis = true
+                local walker = gui
+                while walker and walker ~= pg do
+                    if walker:IsA("GuiObject") and not walker.Visible then vis = false; break end
+                    walker = walker.Parent
+                end
+                if vis then return true end
+            end
+        end
+    end
+    return false
+end
 -- LP's own safe-zone check — blocks ALL attacks when we're in a safe zone
 -- (server would reject anyway + spam "Cannot attack players in a Safe Zone!")
 local function lpInSafeZone()
     local c = LP.Character
     if not c then return false end
     if c:FindFirstChildOfClass("ForceField") then return true end
+    if _pgSafeZoneBannerVisible() then return true end
     local hrp = c:FindFirstChild("HumanoidRootPart")
-    return hrp and posInSafeZone(hrp.Position) or false
+    if hrp and posInSafeZone(hrp.Position) then return true end
+    return false
 end
+-- invalidate the safezone cache on map change (travel between seas)
+trackConn(LP.CharacterAdded:Connect(function()
+    _safeZoneCache.invalidated = true
+end))
+-- Pick the nearest alive, hittable player (team + safezone filtered).
+-- Distance is measured in 3D from LP's HRP.
 local function nearestBountyTarget()
     local myHrp = LP.Character and LP.Character:FindFirstChild("HumanoidRootPart")
     if not myHrp then return nil end
-    -- never pick a target while LP is in a safe zone (no attacks possible)
     if lpInSafeZone() then return nil end
     local best, bd
+    local myPos = myHrp.Position
     for _, p in Players:GetPlayers() do
         if p ~= LP and playerAlive(p) and not teamExcludes(p) and not inSafeZone(p) then
             local hrp = p.Character and p.Character:FindFirstChild("HumanoidRootPart")
             if hrp then
-                local d = (hrp.Position - myHrp.Position).Magnitude
-                if not bd or d < bd then best, bd = p, d end
+                local d = (hrp.Position - myPos).Magnitude
+                if not bd or d < bd then
+                    best, bd = p, d
+                end
             end
         end
+    end
+    if best then
+        dbg("bounty", string.format("TARGET -> %s @ %.0f studs", best.Name, bd), true)
     end
     return best, bd
 end
