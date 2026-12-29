@@ -1111,9 +1111,16 @@ X._abandoned = setmetatable({}, {__mode = "k"})  -- boats being replaced by a bo
 local function myBoat()
     if not workspace:FindFirstChild("Boats") then return end
     for _, v in safeChildren(workspace.Boats) do
-        if v:IsA("Model") and not X._abandoned[v] and v:FindFirstChild("Owner") and tostring(v.Owner.Value) == LP.Name
-          and v:FindFirstChild("Humanoid") and v.Humanoid.Value > 0 and v:FindFirstChild("Engine") and dist(v.Engine) <= 6000 then
-            return v
+        -- every boat type: Guardian has an "Engine" part, others (Beast Hunter, log 22:29) may not -> any pivot part.
+        -- Owner may hold a name or a Player object.
+        if v:IsA("Model") and not X._abandoned[v] then
+            local ow = v:FindFirstChild("Owner")
+            local ov = ow and ow.Value
+            local mine = ov ~= nil and (ov == LP or tostring(ov) == LP.Name)
+            local hv = v:FindFirstChild("Humanoid")
+            local hpOk = hv and tonumber(hv.Value) and hv.Value > 0
+            local piv = v:FindFirstChild("Engine") or v.PrimaryPart or v:FindFirstChild("VehicleSeat", true) or v:FindFirstChildWhichIsA("BasePart", true)
+            if mine and hpOk and piv and dist(piv) <= 6000 then return v end
         end
     end
 end
@@ -1493,6 +1500,11 @@ end
 -- BLOX FRUITS BOAT: "VehicleSeat" is a plain Part, not a real VehicleSeat class.
 -- Find real Seat instance; if none, we glue character to the seat Part via CFrame lock.
 local function findRealSeat(b)
+    -- PRIORITY 0 (all boat types): any part whose ServerSeatRole is "Helm" - the ServerSeat system seats on tagged
+    -- parts, which are not always VehicleSeats (Beast Hunter, log 22:29: never tweened to a seat)
+    for _, v in b:GetDescendants() do
+        if v:IsA("BasePart") and v:GetAttribute("ServerSeatRole") == "Helm" then return v, true end
+    end
     -- PRIORITY: Helm (driver) seat first, avoid Cannon/Harpoon
     for _, v in b:GetDescendants() do
         if (v:IsA("VehicleSeat") or v:IsA("Seat")) then
@@ -1656,7 +1668,7 @@ end
 -- BOAT MOVE — ANCHOR TRICK: prevents server physics correction + real CFrame move
 -- key: anchor Engine → set CFrame → unanchor. all welded parts (hull, sail, seat) follow.
 local function pickBoatPivot(b)
-    return b:FindFirstChild("Engine") or b.PrimaryPart or b:FindFirstChild("VehicleSeat")
+    return b:FindFirstChild("Engine") or b.PrimaryPart or b:FindFirstChild("VehicleSeat", true) or b:FindFirstChildWhichIsA("BasePart", true)
 end
 
 -- WORLD EDGE: hard-clamp so boat NEVER sails off the map
@@ -3113,7 +3125,7 @@ local function startBoatBoost()
         -- B) stats patching for speed override
         if F.BoatBoost then hookStatsForBoat() end
         -- deep debug: log boat state every logInterval
-        local engine = b:FindFirstChild("Engine")
+        local engine = pickBoatPivot(b)
         if engine then
             local vel = engine.AssemblyLinearVelocity
             local speed = math.sqrt(vel.X*vel.X + vel.Z*vel.Z)
@@ -3777,7 +3789,8 @@ local function autoSeaEvent()
             dbg("sea","buying " .. (F.BoatType or "Brigade") .. " (auto)", true)
             buyBoat(F.BoatType or "Brigade")
         else
-            dbg("sea","waiting " .. math.floor((F.BoatSitDelay or 15) - since) .. "s before retry buy", true)
+            if (X._waitBuyLog or 0) + 3 < tick() then X._waitBuyLog = tick(); dbg("sea","waiting " .. math.floor((F.BoatSitDelay or 15) - since) .. "s before retry buy", true) end
+            task.wait(0.5)  -- log 22:29:15: this branch spun hundreds of times per second
         end
         return
     end
