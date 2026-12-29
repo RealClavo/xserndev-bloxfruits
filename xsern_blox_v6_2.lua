@@ -6657,7 +6657,17 @@ local BountyState = {
     hopPending = false,
     deadThisChase = {},     -- [userId] = true (reset after they respawn alive again)
     cfgFileBounty = CFG .. "/bounty.json",
+    -- Chase tracking: when the nearest target stays the same across ticks AND
+    -- its distance stays large (> CHASE_GIVEUP_DIST) for > CHASE_GIVEUP_SECONDS,
+    -- temporarily ban them so the next-nearest target gets picked. Prevents
+    -- infinite chase of a runner.
+    chase = {},             -- [uid] = {startAt=tick, minDist=X, lastDist=X}
+    runnerBan = {},         -- [uid] = tick() ban-expiry
 }
+-- how long a target may stay too far away before we give up on them
+local CHASE_GIVEUP_SECONDS = 8
+local CHASE_GIVEUP_DIST    = 250     -- "too far away" threshold for giveup
+local RUNNER_BAN_SECONDS   = 20      -- ban a confirmed runner for N seconds
 
 local BountyKeys = {"AutoBounty","BountyM1Weapon","BountyHoverHeight","BountyM1Delay","BountySkillGap",
     "BountyAutoHop","BountyKillsPerPlayer","BountyRetreatHP","BountyEngageHP","BountyAutoLoadCfg"}
@@ -6757,6 +6767,14 @@ local function _getSafeZoneParts()
     if _safeZoneCache.invalidated or (tick() - _safeZoneCache.at > 10) then
         _refreshSafeZoneCache()
     end
+    -- If the refresh produced zero parts (roots not yet loaded / sea transition
+    -- in progress) short-circuit the 10s TTL: try again on the next call after
+    -- 0.5s. Without this the cache would stick at 0 for the full TTL and every
+    -- player would look "not in SZ" while BF's banner says we ARE in one.
+    if #_safeZoneCache.parts == 0 and tick() - _safeZoneCache.at > 0.5 then
+        BDBG("SZ cache: 0 parts, retry soon")
+        _safeZoneCache.invalidated = true
+    end
     return _safeZoneCache.parts
 end
 -- Safezone parts are typically flat disks on the ground. Extend the OBB
@@ -6819,24 +6837,59 @@ local function _pgSafeZoneBannerVisible()
         if gui:IsA("TextLabel") or gui:IsA("TextButton") then
             local txt = (gui.Text or ""):lower()
             if txt:find("safe zone") and (txt:find("pvp") or txt:find("disabled")) then
-                -- walk up and verify every layer is visible
-                local vis = true
-                local walker = gui
-                while walker and walker ~= pg do
-                    if walker:IsA("GuiObject") and walker.Visible == false then vis = false; break end
-                    if walker:IsA("ScreenGui") and walker.Enabled == false then vis = false; break end
-                    if walker:IsA("LayerCollector") and walker.Enabled == false then vis = false; break end
-                    walker = walker.Parent
-                end
-                if vis then
-                    BDBG("_pgSafeZoneBannerVisible HIT: %s text=%q", gui:GetFullName(), gui.Text or "")
-                    if (BountyState._bannerLog or 0) + 5 < tick() then
-                        BountyState._bannerLog = tick()
-                        dbg("bounty", "safe-zone banner detected via PlayerGui", true)
-                    end
-                    return true
+                -- Also require the label itself to be VISUALLY present. BF's HUD
+                -- keeps the label widget in the tree even outside safe zones but
+                -- zero-sizes it or sets TextTransparency=1 to hide it. Check both.
+                local labelShown = gui.Visible
+                    and (gui.TextTransparency or 0) < 1
+                    and gui.AbsoluteSize.X > 0 and gui.AbsoluteSize.Y > 0
+                if not labelShown then
+                    BDBG("banner: %s matches text but widget itself not shown "
+                        .."(Visible=%s TextTrans=%.2f AbsSize=%.0fx%.0f)",
+                        gui:GetFullName(), tostring(gui.Visible),
+                        gui.TextTransparency or 0,
+                        gui.AbsoluteSize.X, gui.AbsoluteSize.Y)
                 else
-                    BDBG("_pgSafeZoneBannerVisible match-but-hidden: %s", gui:GetFullName())
+                    -- Walk up; log which exact ancestor fails so we know which
+                    -- attribute BF toggles.
+                    local vis, failReason = true, nil
+                    local walker = gui.Parent
+                    while walker and walker ~= pg do
+                        if walker:IsA("GuiObject") and walker.Visible == false then
+                            vis = false
+                            failReason = "GuiObject.Visible=false @ "..walker:GetFullName()
+                            break
+                        end
+                        if walker:IsA("ScreenGui") and walker.Enabled == false then
+                            vis = false
+                            failReason = "ScreenGui.Enabled=false @ "..walker:GetFullName()
+                            break
+                        end
+                        if walker:IsA("LayerCollector") and walker.Enabled == false then
+                            vis = false
+                            failReason = "LayerCollector.Enabled=false @ "..walker:GetFullName()
+                            break
+                        end
+                        -- Zero-size ancestor also hides children
+                        if walker:IsA("GuiObject") and walker.AbsoluteSize.X == 0 then
+                            vis = false
+                            failReason = "zero-width @ "..walker:GetFullName()
+                            break
+                        end
+                        walker = walker.Parent
+                    end
+                    if vis then
+                        BDBG("banner HIT: %s text=%q (widget visible, ancestors ok)",
+                            gui:GetFullName(), gui.Text or "")
+                        if (BountyState._bannerLog or 0) + 5 < tick() then
+                            BountyState._bannerLog = tick()
+                            dbg("bounty", "safe-zone banner detected via PlayerGui", true)
+                        end
+                        return true
+                    else
+                        BDBG("banner: %s widget OK but ancestor hidden: %s",
+                            gui:GetFullName(), failReason or "?")
+                    end
                 end
             end
         end
@@ -7049,6 +7102,11 @@ local function nearestBountyTarget()
                 local ago = tick() - (BountyState.recentDead[p.UserId] or 0)
                 BDBG("  [SKIP] %s: died %.1fs ago (cooldown %ds)",
                     p.Name, ago, RECENT_DEAD_COOLDOWN)
+            elseif BountyState.runnerBan[p.UserId]
+                   and tick() < BountyState.runnerBan[p.UserId] then
+                skipped[#skipped+1] = p.Name .. "(runner-ban)"
+                local rem = BountyState.runnerBan[p.UserId] - tick()
+                BDBG("  [SKIP] %s: runner-ban %.1fs remaining", p.Name, rem)
             elseif not _playerLikelyAlive(p) then
                 skipped[#skipped+1] = p.Name .. "(dead)"
                 BDBG("  [SKIP] %s: not alive", p.Name)
@@ -7061,6 +7119,12 @@ local function nearestBountyTarget()
                     skipped[#skipped+1] = p.Name .. "(safe)"
                     BDBG("  [SKIP] %s: in safe zone at (%.0f,%.0f,%.0f)",
                         p.Name, pos.X, pos.Y, pos.Z)
+                elseif math.abs(pos.Y - myPos.Y) > 150 then
+                    -- Different sea layer. Sea 1 is at Y≈36, Sea 2 Y≈2000, Sea 3 Y≈400.
+                    -- A player 150+ studs off your Y almost certainly lives in another sea.
+                    skipped[#skipped+1] = p.Name .. "(other-sea)"
+                    BDBG("  [SKIP] %s: other sea (pos.Y=%.0f vs myY=%.0f)",
+                        p.Name, pos.Y, myPos.Y)
                 else
                     local d = (pos - myPos).Magnitude
                     BDBG("  [CAND] %s: d=%.0f studs (%s)",
@@ -7391,12 +7455,82 @@ trackThread(task.spawn(function()
                         BountyState.lastTarget = target
                         BountyState.lastTargetAt = tick()
                         local thrp = target.Character and target.Character:FindFirstChild("HumanoidRootPart")
-                        local anchorPos = thrp and thrp.Position or tpos
-                        BDBG("loop: target=%s hasLocal=%s anchorPos=%s",
+                        local tvel = Vector3.zero
+                        if thrp then
+                            pcall(function() tvel = thrp.AssemblyLinearVelocity end)
+                        end
+                        -- PREDICTIVE anchor: take target's current pos, add his
+                        -- velocity * expected travel time so we aim ahead of him
+                        -- instead of at where he was. Clamp ETA to 3s so we don't
+                        -- fly into the sun when he's at mach speed.
+                        local tweenSpeed = S.TweenSpeed or 170
+                        local rawDist = (r and thrp) and (r.Position - thrp.Position).Magnitude or 0
+                        local eta = math.clamp(rawDist / math.max(tweenSpeed, 1), 0, 3)
+                        local predictedPos = thrp
+                            and (thrp.Position + tvel * eta)
+                            or tpos
+                        BDBG("loop: target=%s hasLocal=%s raw=(%s) vel=(%.0f,%.0f,%.0f)|%.0f eta=%.2fs pred=(%.0f,%.0f,%.0f)",
                             target.Name, tostring(thrp ~= nil),
-                            anchorPos and string.format("(%.0f,%.0f,%.0f)",
-                                anchorPos.X, anchorPos.Y, anchorPos.Z) or "nil")
-                        if anchorPos and r then
+                            thrp and string.format("%.0f,%.0f,%.0f", thrp.Position.X, thrp.Position.Y, thrp.Position.Z) or "?",
+                            tvel.X, tvel.Y, tvel.Z, tvel.Magnitude, eta,
+                            predictedPos.X, predictedPos.Y, predictedPos.Z)
+                        -- RUNNER DETECTION — ban ONLY if all of these hold:
+                        --   (a) target is far right now (> CHASE_GIVEUP_DIST)
+                        --   (b) chased for at least CHASE_GIVEUP_SECONDS
+                        --   (c) target is moving under its own power > RUNNER_MIN_SPEED
+                        --   (d) RECENT progress is stagnant — dist not meaningfully
+                        --       dropping. We look only at the LAST window: the distance
+                        --       we had 2-3 seconds ago vs now. If "now" isn't at least
+                        --       MIN_PROGRESS studs closer, we're stuck.
+                        -- This fixes the false-positive where a long tween to a static
+                        -- target would ban them: in that case rawDist decreases
+                        -- monotonically → progress is huge → no ban.
+                        local RUNNER_MIN_SPEED = 20
+                        local MIN_PROGRESS     = 150   -- studs we must have closed over the window
+                        local runnerBanned = false
+                        local chase = BountyState.chase[uid]
+                        if rawDist > CHASE_GIVEUP_DIST then
+                            if not chase then
+                                BountyState.chase[uid] = {
+                                    startAt = tick(),
+                                    windowStartAt = tick(),
+                                    windowStartDist = rawDist,
+                                }
+                            else
+                                local chasedFor = tick() - chase.startAt
+                                local windowAge = tick() - chase.windowStartAt
+                                local tgtSpeed = tvel.Magnitude
+                                -- After each window elapses, evaluate progress and
+                                -- either ban, reset the window, or keep going.
+                                if windowAge >= CHASE_GIVEUP_SECONDS then
+                                    local progress = chase.windowStartDist - rawDist
+                                    local moveOk = tgtSpeed > RUNNER_MIN_SPEED
+                                    local stuckOk = progress < MIN_PROGRESS
+                                    BDBG("chase(%s): window elapsed, progress=%.0f studs (need >=%.0f to clear), tgtSpeed=%.0f",
+                                        target.Name, progress, MIN_PROGRESS, tgtSpeed)
+                                    if moveOk and stuckOk then
+                                        BDBG("RUNNER DETECTED: %s moved %.0f stud/s, we closed only %.0f studs over %.1fs -> banning %ds",
+                                            target.Name, tgtSpeed, progress, windowAge, RUNNER_BAN_SECONDS)
+                                        dbg("bounty", ("runner %s banned for %ds"):format(target.Name, RUNNER_BAN_SECONDS), true)
+                                        BountyState.runnerBan[uid] = tick() + RUNNER_BAN_SECONDS
+                                        BountyState.chase[uid] = nil
+                                        pcall(stopTween)
+                                        runnerBanned = true
+                                    else
+                                        -- Making progress OR target is stationary → new window
+                                        chase.windowStartAt = tick()
+                                        chase.windowStartDist = rawDist
+                                    end
+                                end
+                            end
+                        else
+                            if chase then
+                                BDBG("chase(%s): caught up (d=%.0f), reset", target.Name, rawDist)
+                                BountyState.chase[uid] = nil
+                            end
+                        end
+                        local anchorPos = predictedPos
+                        if not runnerBanned and anchorPos and r then
                             local hoverPos = anchorPos + Vector3.new(0, S.BountyHoverHeight or 20, 0)
                             local toHover = (r.Position - hoverPos).Magnitude
                             local inPosition = toHover <= 10
@@ -7407,12 +7541,12 @@ trackThread(task.spawn(function()
                             pcall(function() r.AssemblyAngularVelocity = Vector3.zero end)
                             if not inPosition then
                                 BDBG("hover: tween -> (%.0f,%.0f,%.0f) speed=%d",
-                                    hoverPos.X, hoverPos.Y, hoverPos.Z, S.TweenSpeed or 170)
-                                tween(hoverPos, S.TweenSpeed or 170, 0)
+                                    hoverPos.X, hoverPos.Y, hoverPos.Z, tweenSpeed)
+                                tween(hoverPos, tweenSpeed, 0)
                             else
                                 pcall(stopTween)
                                 pcall(function()
-                                    r.CFrame = CFrame.lookAt(r.Position, anchorPos)
+                                    r.CFrame = CFrame.lookAt(r.Position, thrp and thrp.Position or anchorPos)
                                 end)
                             end
                             if inPosition and thrp then
