@@ -7525,7 +7525,12 @@ local function bountyHop()
     task.wait(1)
     local ok, err = pcall(U.hopLow, 8)
     BDBG("bountyHop: hopLow result ok=%s err=%s", tostring(ok), tostring(err))
-    task.delay(60, function() BountyState.hopPending = false end)
+    -- Fallback timeout: if hopLow silently failed or server-swap didn't fire
+    -- CharacterAdded, release the lock after 15s instead of 60s. 60s was too
+    -- long — bounty was dead in the water while the user could see hittable
+    -- players right there. CharacterAdded listener also resets this on
+    -- post-hop respawn.
+    task.delay(15, function() BountyState.hopPending = false end)
 end
 
 -- MAIN BOUNTY LOOP
@@ -7692,7 +7697,11 @@ trackThread(task.spawn(function()
                                     tostring(inPosition), tostring(lpSZ),
                                     tostring(tgtSZ), tostring(F.BountyEnableM1 ~= false))
                                 if lpSZ then
-                                    BDBG("ATTACK SUPPRESSED: LP in safe zone")
+                                    BDBG("ATTACK SUPPRESSED: LP in safe zone -> releasing char")
+                                    -- Char UNLOCK: release hover state so user (or BF itself)
+                                    -- can move freely while in safe zone.
+                                    pcall(stopTween)
+                                    if h then pcall(function() h.PlatformStand = false end) end
                                     if (BountyState._szLog or 0) + 5 < tick() then
                                         BountyState._szLog = tick()
                                         dbg("bounty", "LP in safe zone — attacks suppressed", true)
@@ -7757,7 +7766,22 @@ trackThread(task.spawn(function()
                     local lpSZ = lpInSafeZone()
                     BDBG("no-target branch: anyHittable=%s lpSZ=%s autoHop=%s",
                         tostring(any), tostring(lpSZ), tostring(F.BountyAutoHop))
-                    if F.BountyAutoHop and (not any or lpSZ) then bountyHop() end
+                    -- FIX: only hop when the server is truly cleared (no hittable
+                    -- players). LP in a safe zone with hittable players outside
+                    -- = wait for us to leave the zone, NOT hop. Earlier code had
+                    -- `(not any or lpSZ)` which spammed hops the moment we
+                    -- touched a safe-zone edge, locking bounty for 60s per hop.
+                    if F.BountyAutoHop and not any then bountyHop() end
+                    -- CHAR UNLOCK while no attack target is being pursued: release
+                    -- PlatformStand + any lingering attack-tween + velocity clamp.
+                    -- Otherwise the user (or the game's own skills) can't control
+                    -- the char. This was the "character vast zodra ik een Z move
+                    -- doe" bug — bounty's hover state was still clamping movement.
+                    local _, myR, myH = getChar()
+                    if myR then
+                        pcall(stopTween)
+                        if myH then pcall(function() myH.PlatformStand = false end) end
+                    end
                     task.wait(1)
                 end
             end
@@ -8667,8 +8691,18 @@ getgenv().xSern_ArgDumper = getgenv().xSern_ArgDumper or (function()
                 notify("Args Dumper", "executor lacks file API", 4)
                 return false
             end
+            -- Generate a FRESH session file every enable() so re-inject doesn't
+            -- overwrite the previous dump. Format: dump_YYYYMMDD_HHMMSS.json.
+            -- YYYYMMDD part rolls over at midnight, HHMMSS changes each enable.
+            -- Folder stays constant.
+            local fresh = os.date("%Y%m%d_%H%M%S")
+            sessionStamp  = fresh
+            State.file    = rootFolder .. "/dump_" .. fresh .. ".json"
             State.enabled = true
             State.lastFlush = tick()
+            State.buffer = {}
+            State.totalCalls = 0
+            State.totalFlushed = 0
             notify("Args Dumper", "ON -> " .. State.file, 4)
             return true
         end,
