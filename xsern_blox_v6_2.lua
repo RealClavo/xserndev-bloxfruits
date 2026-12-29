@@ -6364,9 +6364,23 @@ do  -- AUTO OBSERVATION (E)
     end)
 end
 do  -- AUTO HAKI (J, armament / body haki)
-    local B = {offSince = nil, at = 0, logAt = 0}
+    local B = {offSince = nil, at = 0, logAt = 0, userPressAt = 0}
+    -- Watch for USER's own J press and pause AutoBuso for 5s after it.
+    -- Without this, AutoBuso races against the user's toggle: user presses J
+    -- to turn haki OFF, 1s later AutoBuso turns it back ON.
+    pcall(function()
+        local UIS = game:GetService("UserInputService")
+        trackConn(UIS.InputBegan:Connect(function(input, processed)
+            if processed then return end
+            if input.KeyCode == Enum.KeyCode.J then
+                B.userPressAt = tick()
+            end
+        end))
+    end)
     X.addFeature("AutoBuso", 0.4, function()
         if not F.AutoBuso or F.MasterToggle == false then B.offSince = nil return end
+        -- RESPECT user's manual J for 5 seconds after they press it.
+        if tick() - B.userPressAt < 5 then return end
         local c, h = X.alive()
         if not h then B.offSince = nil return end
         if not c:HasTag("Buso") then
@@ -6924,6 +6938,10 @@ local function _pgSafeZoneBannerVisible()
     end
     return false
 end
+-- Banner check result cache: scanning PlayerGui descendants every single loop
+-- tick was eating ~30% CPU and causing the heavy lag the user reported.
+-- Cache for 0.75s, which is still responsive for entering/leaving safe zones.
+local _bannerCache = {at = 0, lpSZ = false, died = false}
 -- Additional banner check: BF shows "Died Recently - PvP disabled" for a few
 -- seconds after respawn. During that window attacks will be rejected and the
 -- char can't move properly, so we must pause bounty like we would in a SZ.
@@ -6953,26 +6971,29 @@ local function _pgDiedRecentlyBannerVisible()
     end
     return false
 end
--- LP's own safe-zone check — blocks ALL attacks when we're in a safe zone
--- (server would reject anyway + spam "Cannot attack players in a Safe Zone!")
+-- LP's own safe-zone check — blocks ALL attacks when we're in a safe zone.
+-- Cached: 0.75s is more than fast enough to react to zone transitions and
+-- keeps the expensive PlayerGui descendants scan from running 15x/sec.
 local function lpInSafeZone()
+    if tick() - _bannerCache.at < 0.75 then
+        return _bannerCache.lpSZ
+    end
     local c = LP.Character
-    if not c then BDBG("lpInSafeZone: LP.Character nil"); return false end
-    if c:FindFirstChildOfClass("ForceField") then
-        BDBG("lpInSafeZone: ForceField -> true (spawn immunity)")
-        return true
+    if not c then
+        _bannerCache = {at = tick(), lpSZ = false, died = false}
+        return false
     end
-    if _pgDiedRecentlyBannerVisible() then
-        BDBG("lpInSafeZone: Died Recently banner -> true (post-respawn)")
-        return true
+    local result = false
+    if c:FindFirstChildOfClass("ForceField") then result = true
+    elseif _pgDiedRecentlyBannerVisible() then result = true
+    elseif _pgSafeZoneBannerVisible() then result = true
     end
-    if _pgSafeZoneBannerVisible() then
-        BDBG("lpInSafeZone: banner -> true")
-        return true
+    if not result then
+        local hrp = c:FindFirstChild("HumanoidRootPart")
+        if hrp and posInSafeZone(hrp.Position) then result = true end
     end
-    local hrp = c:FindFirstChild("HumanoidRootPart")
-    if hrp and posInSafeZone(hrp.Position) then return true end
-    return false
+    _bannerCache = {at = tick(), lpSZ = result, died = false}
+    return result
 end
 -- invalidate the safezone cache on map change (travel between seas)
 -- AND reset bounty hover state on respawn so a fresh char doesn't inherit
@@ -7506,11 +7527,17 @@ local function bountySkillRotate(target)
     _markHitType(target.UserId, wname)
 end
 
--- retreat: move far above the map so no one can see/hit us
+-- retreat: move to a FIXED altitude above current XZ. Using current Y + 500
+-- caused oscillation: if gravity pulled us down between tween re-issues, the
+-- NEXT target would also be lower, and we'd stutter. Lock onto a stored anchor
+-- the first time retreat starts, then stay there.
 local function retreatPos()
     local _, r = getChar()
     if not r then return nil end
-    return r.Position + Vector3.new(0, 500, 0)
+    if not BountyState._retreatAnchor then
+        BountyState._retreatAnchor = Vector3.new(r.Position.X, r.Position.Y + 500, r.Position.Z)
+    end
+    return BountyState._retreatAnchor
 end
 
 local function bountyHop()
@@ -7571,6 +7598,7 @@ trackThread(task.spawn(function()
             elseif BountyState.retreating and hpPct >= (S.BountyEngageHP or 60) then
                 BountyState.retreating = false
                 BountyState._retreatTPAt = 0
+                BountyState._retreatAnchor = nil   -- free fresh anchor on next retreat
                 BountyState.lastTarget = nil    -- re-pick cleanly
                 pcall(stopTween)                -- stop the climb tween so engage tween can fire fresh
                 BDBG("RE-ENGAGE: hpPct=%.1f threshold=%d", hpPct, S.BountyEngageHP or 60)
@@ -7578,24 +7606,28 @@ trackThread(task.spawn(function()
                 notify("Bounty", ("Re-engaging (%.0f%% HP)"):format(hpPct), 3)
             end
             if BountyState.retreating then
-                -- On the very tick the retreat STARTED we already did stopTween
-                -- above. From now on only re-issue the climb tween every 3s so
-                -- it doesn't fight itself.
                 if h then pcall(function() h.PlatformStand = true end) end
-                if r then
-                    pcall(function() r.AssemblyLinearVelocity = Vector3.zero end)
-                    pcall(function() r.AssemblyAngularVelocity = Vector3.zero end)
-                end
-                if r and tick() - (BountyState._retreatTPAt or 0) > 3 then
-                    BountyState._retreatTPAt = tick()
-                    local rp = retreatPos()
-                    if rp then
-                        BDBG("retreat: tween -> (%.0f,%.0f,%.0f) speed=%d",
-                            rp.X, rp.Y, rp.Z, S.TweenSpeed or 170)
-                        tween(rp, S.TweenSpeed or 170, 0)
+                local rp = retreatPos()
+                if r and rp then
+                    local up = (r.Position - rp).Magnitude
+                    -- Only issue a new tween if we're actually below the anchor
+                    -- AND no tween fired recently (10s cooldown). Prevents the
+                    -- "tween every 3s → stutter" oscillation the user reported.
+                    if up > 30 and tick() - (BountyState._retreatTPAt or 0) > 10 then
+                        BountyState._retreatTPAt = tick()
+                        BDBG("retreat: tween -> (%.0f,%.0f,%.0f) speed=%d (up=%.0f)",
+                            rp.X, rp.Y, rp.Z, S.TweenSpeed or 170, up)
+                        pcall(function() tween(rp, S.TweenSpeed or 170, 0) end)
+                    end
+                    -- Clamp velocity only when at the anchor so gravity doesn't
+                    -- pull us down between retries.
+                    if up <= 30 then
+                        pcall(function() r.AssemblyLinearVelocity = Vector3.zero end)
+                        pcall(function() r.AssemblyAngularVelocity = Vector3.zero end)
+                        pcall(stopTween)
                     end
                 end
-                task.wait(0.5)
+                task.wait(1)
             else
                 local target, tdist, tpos = nearestBountyTarget()
                 if target then
@@ -7645,50 +7677,40 @@ trackThread(task.spawn(function()
                         if anchorPos and r then
                             local hoverPos = anchorPos + Vector3.new(0, S.BountyHoverHeight or 20, 0)
                             local toHover = (r.Position - hoverPos).Magnitude
-                            local inPosition = toHover <= 10
-                            BDBG("hover: toHover=%.1f studs inPosition=%s (hoverHeight=%d) myPos=(%.0f,%.0f,%.0f)",
-                                toHover, tostring(inPosition), S.BountyHoverHeight or 20,
-                                r.Position.X, r.Position.Y, r.Position.Z)
-                            -- STUCK DETECTION: track our own displacement across ticks.
-                            -- If we barely move (< 5 studs over 2s) while toHover is big,
-                            -- something is clamping us — PlatformStand+zero-velocity
-                            -- combined with a failed tween, or BF recovering position.
-                            -- Recovery: temporarily release PlatformStand, clear velocity,
-                            -- re-issue tween.
-                            local now = tick()
-                            if not BountyState._stuckSample or now - BountyState._stuckSample.at > 2 then
-                                if BountyState._stuckSample and not inPosition then
-                                    local moved = (r.Position - BountyState._stuckSample.pos).Magnitude
-                                    if moved < 5 and BountyState._stuckSample.toHover > 50 then
-                                        BDBG("STUCK DETECTED: moved %.1f studs in 2s while toHover=%.0f -> RECOVERY",
-                                            moved, BountyState._stuckSample.toHover)
-                                        pcall(stopTween)
-                                        if h then pcall(function() h.PlatformStand = false end) end
-                                        pcall(function() r.AssemblyLinearVelocity = Vector3.zero end)
-                                        task.wait(0.2)  -- let physics settle
-                                        if h then pcall(function() h.PlatformStand = true end) end
-                                    end
-                                end
-                                BountyState._stuckSample = {at = now, pos = r.Position, toHover = toHover}
-                            end
+                            -- WIDER inPosition threshold (was 10, now 25). With
+                            -- 10 we almost never reach attack-gate because the
+                            -- tween settles ~15-25 studs from the exact hover
+                            -- point and the target is also drifting.
+                            local inPosition = toHover <= 25
+                            BDBG("hover: toHover=%.1f inPos=%s (height=%d)",
+                                toHover, tostring(inPosition), S.BountyHoverHeight or 20)
+                            -- CRITICAL FIX: do NOT clamp AssemblyLinearVelocity
+                            -- every tick — that KILLS the tween because TweenService
+                            -- moves CFrame while physics velocity stays zero,
+                            -- producing jerky micro-steps the server rejects.
+                            -- Clamp only when we're close enough that momentum
+                            -- would overshoot the target (inPosition).
                             if h then pcall(function() h.PlatformStand = true end) end
-                            pcall(function() r.AssemblyLinearVelocity = Vector3.zero end)
-                            pcall(function() r.AssemblyAngularVelocity = Vector3.zero end)
-                            if not inPosition then
-                                BDBG("hover: tween -> (%.0f,%.0f,%.0f) speed=%d (from %.0f,%.0f,%.0f)",
-                                    hoverPos.X, hoverPos.Y, hoverPos.Z, tweenSpeed,
-                                    r.Position.X, r.Position.Y, r.Position.Z)
-                                local tweenOk, tweenErr = pcall(function()
-                                    tween(hoverPos, tweenSpeed, 0)
-                                end)
-                                if not tweenOk then
-                                    BDBG("hover: tween call FAILED: %s", tostring(tweenErr))
-                                end
-                            else
+                            if inPosition then
+                                pcall(function() r.AssemblyLinearVelocity = Vector3.zero end)
+                                pcall(function() r.AssemblyAngularVelocity = Vector3.zero end)
                                 pcall(stopTween)
                                 pcall(function()
                                     r.CFrame = CFrame.lookAt(r.Position, thrp and thrp.Position or anchorPos)
                                 end)
+                            else
+                                -- Only RE-ISSUE a tween when the target moved
+                                -- significantly since the last one (>20 studs).
+                                -- Spamming a new tween every tick (15x/sec) resets
+                                -- the lerp from scratch and the char can never
+                                -- get there. BF also throttles position updates.
+                                local last = BountyState._lastTweenTo
+                                if not last or (last - hoverPos).Magnitude > 20 then
+                                    BountyState._lastTweenTo = hoverPos
+                                    BDBG("hover: tween -> (%.0f,%.0f,%.0f) speed=%d",
+                                        hoverPos.X, hoverPos.Y, hoverPos.Z, tweenSpeed)
+                                    pcall(function() tween(hoverPos, tweenSpeed, 0) end)
+                                end
                             end
                             if inPosition and thrp then
                                 local lpSZ = lpInSafeZone()
@@ -7760,7 +7782,12 @@ trackThread(task.spawn(function()
                             bountyHop()
                         end
                     end
-                    task.wait((S.BountyM1Delay or 20) / 1000)
+                    -- Loop throttle: min 150ms between target-scan iterations
+                    -- regardless of M1 delay setting. Running the full scan 50x/s
+                    -- destroyed FPS. M1 delay is the cadence for ATTACK registerHit
+                    -- calls, not for the scanner loop.
+                    local wait_s = math.max(0.15, (S.BountyM1Delay or 20) / 1000)
+                    task.wait(wait_s)
                 else
                     local any = anyHittablePlayer()
                     local lpSZ = lpInSafeZone()
