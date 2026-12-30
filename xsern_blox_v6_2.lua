@@ -6646,13 +6646,10 @@ Tabs.Bounty:AddDropdown("BountyKeys",{
 end)
 
 Tabs.Bounty:AddSlider("BountyHoverHeight",{Title="Hover height above player", Default=20, Min=4, Max=40, Rounding=0}):OnChanged(function(v) S.BountyHoverHeight=v end); S.BountyHoverHeight=20
--- Follow stiffness: how aggressively the BodyPosition tracks the target.
--- Higher = snappier follow, but can look jerky near the target.
-Tabs.Bounty:AddSlider("BountyHoverP",{Title="Hover follow stiffness (P)", Default=40000, Min=5000, Max=200000, Rounding=0}):OnChanged(function(v) S.BountyHoverP=v end); S.BountyHoverP=40000
--- Initialization step: how many studs per tick to glide during first approach.
--- Higher = faster initial travel (but can trigger server anti-cheat if too high).
--- Lower = softer, slower first approach.
-Tabs.Bounty:AddSlider("BountyInitStep",{Title="Initial approach step (studs/tick)", Default=60, Min=10, Max=200, Rounding=0}):OnChanged(function(v) S.BountyInitStep=v end); S.BountyInitStep=60
+-- TweenService hover speed in studs/sec. Linear motion from current pos to
+-- hover point. 170 is safe (same as fly speed cap). Up to 500 if your ping
+-- allows. Higher = faster follow when target runs.
+Tabs.Bounty:AddSlider("BountyHoverP",{Title="Hover tween speed (studs/sec)", Default=170, Min=50, Max=500, Rounding=0}):OnChanged(function(v) S.BountyHoverP=v end); S.BountyHoverP=170
 -- Skill rotation gap: how long between individual key presses.
 -- Lower = faster move spam.
 Tabs.Bounty:AddSlider("BountySkillGap",{Title="Skill press gap (ms)", Default=500, Min=50, Max=3000, Rounding=0}):OnChanged(function(v) S.BountySkillGap=v end); S.BountySkillGap=500
@@ -6714,7 +6711,7 @@ local RUNNER_BAN_SECONDS   = 20      -- ban a confirmed runner for N seconds
 -- player happened to spawn closer during the tween, we'd re-pick immediately.
 local TARGET_LOCK_TIMEOUT  = 15      -- max seconds to hold the lock without progress
 
-local BountyKeys = {"AutoBounty","BountyHoverHeight","BountyHoverP","BountyInitStep",
+local BountyKeys = {"AutoBounty","BountyHoverHeight","BountyHoverP",
     "BountySkillGap","BountyWeaponDwell","BountyKeyHold",
     "BountyKeys","BountyAutoHop","BountyKillsPerPlayer","BountyRetreatHP","BountyEngageHP","BountyAutoLoadCfg"}
 
@@ -7605,87 +7602,63 @@ local function bountyAttackOnce(target)
     if ok then _markHitType(target.UserId, F.BountyM1Weapon or "Melee") end
 end
 
--- STEADY HOVER via BodyPosition + BodyGyro + NOCLIP collision group.
--- BodyPosition is better than BodyVelocity for a FIXED hover point: it locks
--- to a target position with controlled dampening, so char doesn't jitter
--- up/down. BodyGyro aims char at target. NO PlatformStand — humanoid stays
--- in normal state so BF skills/haki/V3/V4/M1 all keep working.
--- NOCLIP: we set all char parts to CanCollide=false so hover doesn't stick
--- behind walls. Humanoid walking still works client-side.
-local HOVER_BP_NAME = "xSernBountyHover_BP"
-local HOVER_BG_NAME = "xSernBountyHover_BG"
-local function _noclipChar()
-    local c = LP.Character
-    if not c then return end
-    for _, d in c:GetDescendants() do
-        if d:IsA("BasePart") and d.CanCollide then
-            if not d:GetAttribute("xSernOrigCollide") then
-                d:SetAttribute("xSernOrigCollide", true)
-            end
-            pcall(function() d.CanCollide = false end)
-        end
+-- TWEENSERVICE HOVER: straight-line constant-speed CFrame tween on HRP.
+-- BodyPosition was unreliable (speed depended on ping/physics, couldn't stop
+-- a late one, max P still lagged). TweenService is deterministic: it moves
+-- the HRP from A to B at a fixed duration regardless of physics.
+-- We re-issue the tween only when the target hoverPos moved significantly or
+-- the previous tween completed. That keeps follow responsive without spawning
+-- 30 tweens/sec that fight each other.
+local HOVER_TWEEN_SPEED_DEFAULT = 170  -- studs per second (slider-tunable)
+local _hoverTween = nil
+local _hoverTweenTarget = nil
+local function _bountyHoverStop()
+    if _hoverTween then
+        pcall(function() _hoverTween:Cancel() end)
+        _hoverTween = nil
     end
-end
-local function _reclipChar()
-    local c = LP.Character
-    if not c then return end
-    for _, d in c:GetDescendants() do
-        if d:IsA("BasePart") and d:GetAttribute("xSernOrigCollide") then
-            pcall(function() d.CanCollide = true end)
-            d:SetAttribute("xSernOrigCollide", nil)
-        end
+    _hoverTweenTarget = nil
+    local _, r, h = getChar()
+    if h then pcall(function() h.PlatformStand = false end) end
+    if r then
+        pcall(function() r.AssemblyLinearVelocity = Vector3.zero end)
     end
 end
 local function _bountyHoverTo(hoverPos, lookAtPos)
     local _, r, h = getChar()
     if not r then return end
     if h then pcall(function() h.PlatformStand = false end) end
-    _noclipChar()
-    local pVal = S.BountyHoverP or 40000
-    local bp = r:FindFirstChild(HOVER_BP_NAME)
-    if not bp then
-        bp = Instance.new("BodyPosition")
-        bp.Name = HOVER_BP_NAME
-        bp.MaxForce = Vector3.new(4e6, 4e6, 4e6)
-        bp.D = 2000
-        bp.P = pVal
-        bp.Parent = r
-    else
-        bp.P = pVal
-    end
-    local bg = r:FindFirstChild(HOVER_BG_NAME)
-    if not bg then
-        bg = Instance.new("BodyGyro")
-        bg.Name = HOVER_BG_NAME
-        bg.MaxTorque = Vector3.new(4e6, 4e6, 4e6)
-        bg.P = 4e4
-        bg.D = 500
-        bg.Parent = r
-    end
-    -- INITIALIZATION STEP: when the target is FAR, glide instead of warp-snap.
-    -- Step size is user-controlled via the Bounty slider.
-    local step = S.BountyInitStep or 60
-    local dist = (r.Position - hoverPos).Magnitude
-    local setPos = hoverPos
-    if dist > step then
-        setPos = r.Position + (hoverPos - r.Position).Unit * step
-    end
-    bp.Position = setPos
+    -- Build the destination CFrame: position = hoverPos, orientation = lookAt target.
+    local destCFrame
     if lookAtPos then
-        bg.CFrame = CFrame.lookAt(r.Position, lookAtPos)
+        destCFrame = CFrame.lookAt(hoverPos, lookAtPos)
+    else
+        destCFrame = CFrame.new(hoverPos) * (r.CFrame - r.CFrame.Position)
     end
-end
-local function _bountyHoverStop()
-    local _, r, h = getChar()
-    if r then
-        for _, d in r:GetChildren() do
-            if d.Name == HOVER_BP_NAME or d.Name == HOVER_BG_NAME then
-                pcall(function() d:Destroy() end)
-            end
-        end
+    -- Only (re)start the tween if destination changed significantly or no active tween.
+    local needNew = false
+    if not _hoverTween or not _hoverTweenTarget then
+        needNew = true
+    elseif (_hoverTweenTarget - hoverPos).Magnitude > 8 then
+        needNew = true
+    elseif _hoverTween.PlaybackState ~= Enum.PlaybackState.Playing then
+        needNew = true
     end
-    if h then pcall(function() h.PlatformStand = false end) end
-    _reclipChar()
+    if not needNew then return end
+    local dist = (r.Position - hoverPos).Magnitude
+    if dist < 1 then
+        pcall(function() r.CFrame = destCFrame end)
+        return
+    end
+    local speed = S.BountyHoverP or HOVER_TWEEN_SPEED_DEFAULT
+    speed = math.max(10, speed)
+    local duration = dist / speed
+    -- Cancel previous
+    if _hoverTween then pcall(function() _hoverTween:Cancel() end) end
+    local info = TweenInfo.new(duration, Enum.EasingStyle.Linear, Enum.EasingDirection.Out)
+    _hoverTween = TS:Create(r, info, {CFrame = destCFrame})
+    _hoverTweenTarget = hoverPos
+    _hoverTween:Play()
 end
 BountyState._hoverStop = _bountyHoverStop  -- expose for external cleanup
 -- retreat anchor (unchanged logic)
