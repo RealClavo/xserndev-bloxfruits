@@ -6647,16 +6647,16 @@ end)
 
 Tabs.Bounty:AddSlider("BountyHoverHeight",{Title="Hover height above player", Default=20, Min=4, Max=40, Rounding=0}):OnChanged(function(v) S.BountyHoverHeight=v end); S.BountyHoverHeight=20
 -- TweenService hover speed in studs/sec. Linear motion from current pos to
--- hover point. 170 is safe (same as fly speed cap). Up to 500 if your ping
--- allows. Higher = faster follow when target runs.
-Tabs.Bounty:AddSlider("BountyHoverP",{Title="Hover tween speed (studs/sec)", Default=170, Min=50, Max=500, Rounding=0}):OnChanged(function(v) S.BountyHoverP=v end); S.BountyHoverP=170
+-- hover point. 185 is the tuned default. Up to 500 if your ping allows.
+-- Higher = faster follow when target runs.
+Tabs.Bounty:AddSlider("BountyHoverP",{Title="Hover tween speed (studs/sec)", Default=185, Min=50, Max=500, Rounding=0}):OnChanged(function(v) S.BountyHoverP=v end); S.BountyHoverP=185
 -- Skill rotation gap: how long between individual key presses.
 -- Lower = faster move spam.
-Tabs.Bounty:AddSlider("BountySkillGap",{Title="Skill press gap (ms)", Default=500, Min=50, Max=3000, Rounding=0}):OnChanged(function(v) S.BountySkillGap=v end); S.BountySkillGap=500
+Tabs.Bounty:AddSlider("BountySkillGap",{Title="Skill press gap (ms)", Default=200, Min=50, Max=3000, Rounding=0}):OnChanged(function(v) S.BountySkillGap=v end); S.BountySkillGap=200
 -- Weapon dwell: how long to spend on each weapon before cycling to the next.
-Tabs.Bounty:AddSlider("BountyWeaponDwell",{Title="Seconds per weapon (Melee/Fruit/Sword/Gun)", Default=2, Min=1, Max=10, Rounding=0}):OnChanged(function(v) S.BountyWeaponDwell=v end); S.BountyWeaponDwell=2
+Tabs.Bounty:AddSlider("BountyWeaponDwell",{Title="Seconds per weapon (Melee/Fruit/Sword/Gun)", Default=1, Min=1, Max=10, Rounding=0}):OnChanged(function(v) S.BountyWeaponDwell=v end); S.BountyWeaponDwell=1
 -- Key hold: how long each VIM keypress is held. Shorter = faster chaining.
-Tabs.Bounty:AddSlider("BountyKeyHold",{Title="Key hold time (ms)", Default=60, Min=20, Max=200, Rounding=0}):OnChanged(function(v) S.BountyKeyHold=v end); S.BountyKeyHold=60
+Tabs.Bounty:AddSlider("BountyKeyHold",{Title="Key hold time (ms)", Default=30, Min=20, Max=200, Rounding=0}):OnChanged(function(v) S.BountyKeyHold=v end); S.BountyKeyHold=30
 
 Tabs.Bounty:AddToggle("BountyAutoHop",{Title="Auto server hop (after clear)", Default=true}):OnChanged(function(v) F.BountyAutoHop=v end); F.BountyAutoHop=true
 Tabs.Bounty:AddSlider("BountyKillsPerPlayer",{Title="Kills per player before hop", Default=3, Min=1, Max=10, Rounding=0}):OnChanged(function(v) S.BountyKillsPerPlayer=v end); S.BountyKillsPerPlayer=3
@@ -7499,43 +7499,66 @@ local function _hasWeaponInInventory(wname)
     end
     return false
 end
--- HARD AIM: rotate char (HRP) AND camera to face target. The camera is set
--- INSTANTLY in ONE CFrame operation — previously we did two passes with a wait
--- in between, which made the camera "move in steps" and the first keypress
--- fired before the camera settled, missing the target.
+-- HARD AIM: force HRP rotation + camera + mouse pointer onto the target, then
+-- hold them for a few frames so BF's skill handler reads the correct direction
+-- when the VIM key fires. We do NOT rely on the position tween carrying the
+-- rotation (that was the bug — the tween end-CFrame rotation never actually
+-- commits until the tween finishes, so mid-flight the aim is stale).
 local function _aimAt(hrp)
     if not hrp then return end
     local _, myR = getChar()
+    if not myR then return end
     local tgtPos = hrp.Position
-    if myR then
-        pcall(function()
-            myR.CFrame = CFrame.lookAt(myR.Position, tgtPos)
-        end)
-    end
+    pcall(function()
+        -- Rotate the char body toward the target. Keep current position; only change yaw/pitch.
+        myR.CFrame = CFrame.lookAt(myR.Position, tgtPos)
+        myR.AssemblyAngularVelocity = Vector3.zero
+    end)
     local cam = workspace.CurrentCamera
-    if cam and myR then
+    if cam then
         pcall(function()
             local behind = myR.Position - (tgtPos - myR.Position).Unit * 15
                              + Vector3.new(0, 5, 0)
             cam.CFrame = CFrame.lookAt(behind, tgtPos)
         end)
     end
+    -- Mouse pointer aim (some BF skills check Mouse.Hit, not camera). Use VIM
+    -- to move the mouse to the target's screen position.
+    pcall(function()
+        if cam then
+            local sp, onScreen = cam:WorldToViewportPoint(tgtPos)
+            if onScreen then
+                VIM:SendMouseMoveEvent(sp.X, sp.Y, game)
+            end
+        end
+    end)
 end
--- Press one key for the given weapon. SINGLE aim call (instant camera snap)
--- then immediate press — no "settle" wait that caused the step-camera + miss.
+-- Press one key. Cancels the position tween briefly so our forced aim sticks,
+-- fires the key, then control returns to the main loop which re-issues hover.
 local function _bountyPressKey(target, weapon, keyName)
     local hrp = target.Character and target.Character:FindFirstChild("HumanoidRootPart")
     if not hrp then return end
+    -- STOP the position tween so myR.CFrame rotation we set below is NOT
+    -- overwritten by the next tween step mid-press.
+    if _hoverTween then
+        pcall(function() _hoverTween:Cancel() end)
+        _hoverTween = nil
+    end
+    -- Aim THREE times with a tiny gap so Roblox commits the rotation before VIM fires
+    _aimAt(hrp)
+    task.wait()
     _aimAt(hrp)
     local k = KeyEnum[keyName]
     if not k then return end
     BDBG("press %s (weapon=%s target=%s)", keyName, weapon, target.Name)
-    local holdMs = S.BountyKeyHold or 60
+    local holdMs = S.BountyKeyHold or 30
     pcall(function()
         VIM:SendKeyEvent(true, k, false, game)
         task.wait(holdMs / 1000)
         VIM:SendKeyEvent(false, k, false, game)
     end)
+    -- Re-aim right after release so follow-up VFX cones stay on target
+    _aimAt(hrp)
     _markHitType(target.UserId, weapon)
 end
 -- Called from main loop every tick while hovering in position.
@@ -7555,7 +7578,7 @@ local function bountySkillRotate(target)
     end
     local now = tick()
     -- Weapon switch when dwell elapsed (user-tunable via slider)
-    local dwell = S.BountyWeaponDwell or 2
+    local dwell = S.BountyWeaponDwell or 1
     if now - cs.wStart >= dwell then
         cs.wIdx = (cs.wIdx % #WeaponOrder) + 1
         cs.wStart = now
@@ -7602,14 +7625,15 @@ local function bountyAttackOnce(target)
     if ok then _markHitType(target.UserId, F.BountyM1Weapon or "Melee") end
 end
 
--- TWEENSERVICE HOVER: straight-line constant-speed CFrame tween on HRP.
--- BodyPosition was unreliable (speed depended on ping/physics, couldn't stop
--- a late one, max P still lagged). TweenService is deterministic: it moves
--- the HRP from A to B at a fixed duration regardless of physics.
--- We re-issue the tween only when the target hoverPos moved significantly or
--- the previous tween completed. That keeps follow responsive without spawning
--- 30 tweens/sec that fight each other.
-local HOVER_TWEEN_SPEED_DEFAULT = 170  -- studs per second (slider-tunable)
+-- TWEENSERVICE HOVER + STATIC HOLD.
+-- Two modes:
+--  1. Long-distance travel → real TweenService tween (constant stud/sec)
+--  2. Close hold (<3 studs) → direct CFrame snap + zero velocity each tick
+--     (gravity-proof, no bounce, aim-rotation sticks)
+-- Re-tween threshold is 2 studs so hover TRACKS the enemy instead of drifting
+-- behind. Rotation is rebuilt every call via lookAt, so aim follows target
+-- continuously.
+local HOVER_TWEEN_SPEED_DEFAULT = 185  -- studs per second (slider-tunable)
 local _hoverTween = nil
 local _hoverTweenTarget = nil
 local function _bountyHoverStop()
@@ -7635,40 +7659,102 @@ local function _bountyHoverTo(hoverPos, lookAtPos)
     else
         destCFrame = CFrame.new(hoverPos) * (r.CFrame - r.CFrame.Position)
     end
-    -- Only (re)start the tween if destination changed significantly or no active tween.
+    local dist = (r.Position - hoverPos).Magnitude
+    -- CLOSE-HOLD MODE: inside 3 studs we SNAP every tick. This cancels gravity
+    -- drift (the "bounce" the user reported) and makes the aim-rotation stick
+    -- instantly instead of lagging behind the tween interpolation.
+    if dist < 3 then
+        if _hoverTween then
+            pcall(function() _hoverTween:Cancel() end)
+            _hoverTween = nil
+        end
+        pcall(function()
+            r.CFrame = destCFrame
+            r.AssemblyLinearVelocity = Vector3.zero
+            r.AssemblyAngularVelocity = Vector3.zero
+        end)
+        _hoverTweenTarget = hoverPos
+        return
+    end
+    -- TRAVEL MODE: real linear tween. Re-issue when target moves >2 studs
+    -- (not 8) so we TRACK the enemy instead of drifting behind.
     local needNew = false
     if not _hoverTween or not _hoverTweenTarget then
         needNew = true
-    elseif (_hoverTweenTarget - hoverPos).Magnitude > 8 then
+    elseif (_hoverTweenTarget - hoverPos).Magnitude > 2 then
         needNew = true
     elseif _hoverTween.PlaybackState ~= Enum.PlaybackState.Playing then
         needNew = true
     end
     if not needNew then return end
-    local dist = (r.Position - hoverPos).Magnitude
-    if dist < 1 then
-        pcall(function() r.CFrame = destCFrame end)
-        return
-    end
     local speed = S.BountyHoverP or HOVER_TWEEN_SPEED_DEFAULT
     speed = math.max(10, speed)
     local duration = dist / speed
-    -- Cancel previous
     if _hoverTween then pcall(function() _hoverTween:Cancel() end) end
     local info = TweenInfo.new(duration, Enum.EasingStyle.Linear, Enum.EasingDirection.Out)
     _hoverTween = TS:Create(r, info, {CFrame = destCFrame})
     _hoverTweenTarget = hoverPos
     _hoverTween:Play()
 end
+-- STATIC HOLD for retreat: snap each tick + zero velocity. Blocks gravity
+-- entirely so the char doesn't bounce down → up → down. Caller must invoke
+-- this at ≥10Hz for a steady visual hold.
+local function _bountyHoldStatic(cf)
+    local _, r, h = getChar()
+    if not r then return end
+    if h then pcall(function() h.PlatformStand = false end) end
+    if _hoverTween then
+        pcall(function() _hoverTween:Cancel() end)
+        _hoverTween = nil
+    end
+    pcall(function()
+        r.CFrame = cf
+        r.AssemblyLinearVelocity = Vector3.zero
+        r.AssemblyAngularVelocity = Vector3.zero
+    end)
+end
 BountyState._hoverStop = _bountyHoverStop  -- expose for external cleanup
--- retreat anchor (unchanged logic)
+-- RETREAT ANCHOR: relative to ENEMY position, not absolute. Static Y+500
+-- had a fatal flaw: the enemy could fly up with V3/Dragon/Fruit and reach us
+-- from above during retreat. By anchoring N studs above the enemy's CURRENT
+-- position each tick, we stay out of their reach even as they chase.
+local RETREAT_STUDS_ABOVE_ENEMY = 350  -- high enough most ranged skills can't reach
 local function retreatPos()
     local _, r = getChar()
     if not r then return nil end
-    if not BountyState._retreatAnchor then
-        BountyState._retreatAnchor = Vector3.new(r.Position.X, r.Position.Y + 500, r.Position.Z)
+    -- Get last-known enemy pos (prefer streamed HRP; fallback to last tracked)
+    local enemyPos
+    local lt = BountyState.lastTarget
+    if lt and lt.Character then
+        local thrp = lt.Character:FindFirstChild("HumanoidRootPart")
+        if thrp then enemyPos = thrp.Position end
     end
-    return BountyState._retreatAnchor
+    if not enemyPos then
+        -- scan remaining players for nearest known pos as retreat anchor base
+        local best, bd
+        for _, p in Players:GetPlayers() do
+            if p ~= LP and not teamExcludes(p) and not _recentlyDied(p.UserId) then
+                local pos = _getPlayerPos(p)
+                if pos then
+                    local d = (r.Position - pos).Magnitude
+                    if not best or d < bd then best, bd = pos, d end
+                end
+            end
+        end
+        enemyPos = best
+    end
+    if not enemyPos then
+        -- no enemy at all → just hold our ground high
+        if not BountyState._retreatAnchor then
+            BountyState._retreatAnchor = Vector3.new(r.Position.X, r.Position.Y + 500, r.Position.Z)
+        end
+        return BountyState._retreatAnchor
+    end
+    -- LIVE ANCHOR: recompute every call from the enemy's current pos. This is
+    -- what keeps us ABOVE them as they move or climb.
+    local anchor = Vector3.new(enemyPos.X, enemyPos.Y + RETREAT_STUDS_ABOVE_ENEMY, enemyPos.Z)
+    BountyState._retreatAnchor = anchor  -- stored so logs / debug still see it
+    return anchor
 end
 
 local function bountyHop()
@@ -7747,13 +7833,22 @@ trackThread(task.spawn(function()
                 notify("Bounty", ("Re-engaging (%.0f%% HP)"):format(hpPct), 3)
             end
             if BountyState.retreating then
-                -- Use BodyVelocity hover (NO PlatformStand) so BF skills /
-                -- haki / V3 / V4 keep working even during retreat.
+                -- STATIC HOLD above the enemy. Snap each tick + zero velocity
+                -- so gravity can't pull us down between frames. 10Hz tick so
+                -- the hold looks steady, not bouncy.
                 local rp = retreatPos()
                 if r and rp then
-                    _bountyHoverTo(rp, nil)
+                    local dist = (r.Position - rp).Magnitude
+                    if dist > 60 then
+                        -- Far from retreat anchor → use travel tween to get there fast
+                        _bountyHoverTo(rp, nil)
+                    else
+                        -- Close enough → static hold (gravity-proof)
+                        local keepYaw = r.CFrame - r.CFrame.Position
+                        _bountyHoldStatic(CFrame.new(rp) * keepYaw)
+                    end
                 end
-                task.wait(1)
+                task.wait(0.1)
             else
                 local target, tdist, tpos = nearestBountyTarget()
                 if target then
@@ -7807,7 +7902,9 @@ trackThread(task.spawn(function()
                         if anchorPos and r then
                             local hoverPos = anchorPos + Vector3.new(0, S.BountyHoverHeight or 20, 0)
                             local toHover = (r.Position - hoverPos).Magnitude
-                            local inPosition = toHover <= 25
+                            -- inPos widened to 35 so attacks start firing before we're
+                            -- perfectly glued; the hold-snap keeps us close anyway.
+                            local inPosition = toHover <= 35
                             BDBG("hover: toHover=%.1f inPos=%s",
                                 toHover, tostring(inPosition))
                             -- BodyPosition + BodyGyro + noclip. Steady. No PlatformStand.
@@ -7839,7 +7936,7 @@ trackThread(task.spawn(function()
                                     -- SKILL CLICKER ONLY. No M1 anymore. Cycles through
                                     -- Melee/Fruit/Sword/Gun at WEAPON_DWELL_SECONDS each,
                                     -- firing enabled keys per weapon, all aimed at target.
-                                    if (BountyState._lastSkill or 0) + ((S.BountySkillGap or 1500) / 1000) < tick() then
+                                    if (BountyState._lastSkill or 0) + ((S.BountySkillGap or 200) / 1000) < tick() then
                                         BountyState._lastSkill = tick()
                                         bountySkillRotate(target)
                                     end
@@ -7872,10 +7969,11 @@ trackThread(task.spawn(function()
                             bountyHop()
                         end
                     end
-                    -- Scanner loop throttle: 500ms. Target picking doesn't need
-                    -- to run 15x/sec and doing so was destroying FPS. M1 clicker
-                    -- runs in its own task.spawn below at S.BountyM1Delay cadence.
-                    task.wait(0.5)
+                    -- Attack/hover tick: 100ms. Fast enough that hover tracks the
+                    -- enemy closely (no drift behind) and aim refreshes between
+                    -- presses, but target *picking* is throttled separately
+                    -- via the existing lock-on in nearestBountyTarget.
+                    task.wait(0.1)
                 else
                     local any = anyHittablePlayer()
                     local lpSZ = lpInSafeZone()
