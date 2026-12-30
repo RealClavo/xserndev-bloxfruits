@@ -7196,9 +7196,10 @@ end
 -- BF GetPlayerLocation remote for players outside our streaming range.
 -- Validate a specific target still meets all pick criteria. Returns (pos,hasLocal)
 -- when still valid, nil otherwise.
--- Per-target "last-moved" tracker. A dead ragdoll stays at a fixed HRP pos
--- while its Humanoid may still read Health>0 for a few seconds. If a target's
--- HRP hasn't moved >1 stud in 4s, treat it as dead and break the lock.
+-- Per-target "last-moved" + jump tracker. Three kill criteria:
+--  1. HRP stationary >1.5s (was 4s - ragdoll detection, more aggressive now)
+--  2. HRP jumped >500 studs in a tick (respawn / server-teleport)
+--  3. HRP teleported INTO a safe zone (BF respawn protection)
 BountyState._lastMovedAt = BountyState._lastMovedAt or {}
 BountyState._lastPos     = BountyState._lastPos     or {}
 local function _looksRagdolled(p, pos)
@@ -7211,7 +7212,17 @@ local function _looksRagdolled(p, pos)
         return false
     end
     local age = now - (BountyState._lastMovedAt[uid] or now)
-    return age > 4
+    return age > 1.5
+end
+-- Detect respawn / server TP: HRP jumped >500 studs between ticks → player died
+-- and respawned elsewhere. Mark dead and break the lock immediately.
+BountyState._jumpPrevPos = BountyState._jumpPrevPos or {}
+local function _looksTeleported(p, pos)
+    local uid = p.UserId
+    local prev = BountyState._jumpPrevPos[uid]
+    BountyState._jumpPrevPos[uid] = pos
+    if not prev then return false end
+    return (prev - pos).Magnitude > 500
 end
 local function _targetStillValid(p)
     if not p or not p.Parent then return nil end
@@ -7220,12 +7231,26 @@ local function _targetStillValid(p)
     if not _playerLikelyAlive(p) then return nil end
     local pos, hasLocal = _getPlayerPos(p)
     if not pos then return nil end
-    if posInSafeZone(pos) then return nil end
-    -- Ragdoll detection: stationary HRP for >4s = dead body left behind.
-    -- Mark them as recently-dead so the lock breaks immediately.
+    if posInSafeZone(pos) then
+        -- Target walked / respawned into a safe zone → unhittable, break lock
+        BDBG("target-in-SZ: %s pos=(%.0f,%.0f,%.0f), breaking lock", p.Name, pos.X, pos.Y, pos.Z)
+        BountyState._jumpPrevPos[p.UserId] = nil
+        return nil
+    end
+    if hasLocal and _looksTeleported(p, pos) then
+        _markDead(p.UserId)
+        BDBG("target-teleport: %s jumped >500 studs, marked dead (respawn/tp)", p.Name)
+        return nil
+    end
     if hasLocal and _looksRagdolled(p, pos) then
         _markDead(p.UserId)
-        BDBG("ragdoll-detect: %s stationary >4s, marked dead", p.Name)
+        BDBG("ragdoll-detect: %s stationary >1.5s, marked dead", p.Name)
+        return nil
+    end
+    -- Check ForceField too: a target that just respawned has FF for ~15s
+    local c = p.Character
+    if c and c:FindFirstChildOfClass("ForceField") then
+        BDBG("target-has-FF: %s has ForceField, breaking lock", p.Name)
         return nil
     end
     return pos, hasLocal
@@ -7263,6 +7288,12 @@ local function nearestBountyTarget()
             BDBG("nearestBountyTarget: lock on %s broken (invalid)", locked.Name)
             BountyState.chase[locked.UserId] = nil
             BountyState.lastTarget = nil
+            -- Clear per-target tracking + hover hold so next target starts fresh
+            BountyState._jumpPrevPos[locked.UserId] = nil
+            BountyState._lastPos[locked.UserId] = nil
+            BountyState._lastMovedAt[locked.UserId] = nil
+            if BountyState._clearHoldTarget then BountyState._clearHoldTarget() end
+            if _hoverTween then pcall(function() _hoverTween:Cancel() end); _hoverTween = nil end
             locked = nil
         end
     else
@@ -7748,7 +7779,8 @@ end
 -- 60Hz STEADY-HOLD via Heartbeat. The 100ms loop tick was too slow for a
 -- stationary hover — gravity pulled the char down by ~1-2 studs between
 -- ticks, which is exactly the "pingpong binnen inPos" the logs show.
--- When a hover target is set, Heartbeat snaps HRP to it every frame.
+-- Snap-range is 25 studs (matches inPos threshold) so hold engages the moment
+-- the loop considers us "in position" — no more drift-reset-drift cycles.
 BountyState._holdTarget = nil   -- {pos=Vector3, look=Vector3} or nil
 local _steadyConn = nil
 local function _startSteadyHold()
@@ -7761,9 +7793,10 @@ local function _startSteadyHold()
         local pos = tgt.pos
         local look = tgt.look
         local dist = (r.Position - pos).Magnitude
-        -- Only snap when we're already close (<4 studs). Far-away stays on
-        -- the travel tween, otherwise we'd teleport instead of slide in.
-        if dist > 4 then return end
+        -- SNAP whenever we're within 25 studs — this is the engage radius of
+        -- the loop so hold is on the ENTIRE attack window. Travel >25 studs
+        -- stays on the linear tween.
+        if dist > 25 then return end
         if _hoverTween then
             pcall(function() _hoverTween:Cancel() end)
             _hoverTween = nil
@@ -7984,16 +8017,17 @@ trackThread(task.spawn(function()
                         if anchorPos and r then
                             local hoverPos = anchorPos + Vector3.new(0, S.BountyHoverHeight or 20, 0)
                             local toHover = (r.Position - hoverPos).Magnitude
-                            -- Tight inPos: with 60Hz Heartbeat snap, we glue to
-                            -- hoverPos within 1 frame once we're close. 15 studs
-                            -- is a safe engage threshold.
-                            local inPosition = toHover <= 15
+                            -- inPos == steady snap range (25). Once Heartbeat
+                            -- snaps us, we're at 0 distance within 1 frame, so
+                            -- attacks fire immediately after.
+                            local inPosition = toHover <= 25
                             BDBG("hover: toHover=%.1f inPos=%s",
                                 toHover, tostring(inPosition))
-                            -- Set the 60Hz steady-hold target so Heartbeat snaps us
-                            -- exactly above the enemy with aim-rotation baked in.
-                            -- Parallel: run a tween for the APPROACH; Heartbeat
-                            -- only engages when we're inside 4 studs.
+                            -- 60Hz steady-hold is set EVERY tick regardless of
+                            -- inPosition state. The Heartbeat connection itself
+                            -- gates on 25-stud range, so far-away ticks are
+                            -- no-ops but as soon as the tween gets us close,
+                            -- hold engages instantly (no 100ms gap of gravity).
                             BountyState._setHoldTarget(hoverPos, thrp and thrp.Position or anchorPos)
                             _bountyHoverTo(hoverPos, thrp and thrp.Position or anchorPos)
                             if inPosition and thrp then
