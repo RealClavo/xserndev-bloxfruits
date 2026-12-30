@@ -6646,8 +6646,20 @@ Tabs.Bounty:AddDropdown("BountyKeys",{
 end)
 
 Tabs.Bounty:AddSlider("BountyHoverHeight",{Title="Hover height above player", Default=20, Min=4, Max=40, Rounding=0}):OnChanged(function(v) S.BountyHoverHeight=v end); S.BountyHoverHeight=20
--- M1 delay slider removed with M1s.
-Tabs.Bounty:AddSlider("BountySkillGap",{Title="Skill rotation gap (ms)", Default=1500, Min=100, Max=2000, Rounding=0}):OnChanged(function(v) S.BountySkillGap=v end); S.BountySkillGap=1500
+-- Follow stiffness: how aggressively the BodyPosition tracks the target.
+-- Higher = snappier follow, but can look jerky near the target.
+Tabs.Bounty:AddSlider("BountyHoverP",{Title="Hover follow stiffness (P)", Default=40000, Min=5000, Max=200000, Rounding=0}):OnChanged(function(v) S.BountyHoverP=v end); S.BountyHoverP=40000
+-- Initialization step: how many studs per tick to glide during first approach.
+-- Higher = faster initial travel (but can trigger server anti-cheat if too high).
+-- Lower = softer, slower first approach.
+Tabs.Bounty:AddSlider("BountyInitStep",{Title="Initial approach step (studs/tick)", Default=60, Min=10, Max=200, Rounding=0}):OnChanged(function(v) S.BountyInitStep=v end); S.BountyInitStep=60
+-- Skill rotation gap: how long between individual key presses.
+-- Lower = faster move spam.
+Tabs.Bounty:AddSlider("BountySkillGap",{Title="Skill press gap (ms)", Default=500, Min=50, Max=3000, Rounding=0}):OnChanged(function(v) S.BountySkillGap=v end); S.BountySkillGap=500
+-- Weapon dwell: how long to spend on each weapon before cycling to the next.
+Tabs.Bounty:AddSlider("BountyWeaponDwell",{Title="Seconds per weapon (Melee/Fruit/Sword/Gun)", Default=2, Min=1, Max=10, Rounding=0}):OnChanged(function(v) S.BountyWeaponDwell=v end); S.BountyWeaponDwell=2
+-- Key hold: how long each VIM keypress is held. Shorter = faster chaining.
+Tabs.Bounty:AddSlider("BountyKeyHold",{Title="Key hold time (ms)", Default=60, Min=20, Max=200, Rounding=0}):OnChanged(function(v) S.BountyKeyHold=v end); S.BountyKeyHold=60
 
 Tabs.Bounty:AddToggle("BountyAutoHop",{Title="Auto server hop (after clear)", Default=true}):OnChanged(function(v) F.BountyAutoHop=v end); F.BountyAutoHop=true
 Tabs.Bounty:AddSlider("BountyKillsPerPlayer",{Title="Kills per player before hop", Default=3, Min=1, Max=10, Rounding=0}):OnChanged(function(v) S.BountyKillsPerPlayer=v end); S.BountyKillsPerPlayer=3
@@ -6702,7 +6714,8 @@ local RUNNER_BAN_SECONDS   = 20      -- ban a confirmed runner for N seconds
 -- player happened to spawn closer during the tween, we'd re-pick immediately.
 local TARGET_LOCK_TIMEOUT  = 15      -- max seconds to hold the lock without progress
 
-local BountyKeys = {"AutoBounty","BountyHoverHeight","BountySkillGap",
+local BountyKeys = {"AutoBounty","BountyHoverHeight","BountyHoverP","BountyInitStep",
+    "BountySkillGap","BountyWeaponDwell","BountyKeyHold",
     "BountyKeys","BountyAutoHop","BountyKillsPerPlayer","BountyRetreatHP","BountyEngageHP","BountyAutoLoadCfg"}
 
 local function saveBountyConfig()
@@ -7460,7 +7473,6 @@ end
 -- The cycler spends WEAPON_DWELL_SECONDS on each weapon, fires all enabled
 -- keys for that weapon type, then switches. Order: Melee → Blox Fruit →
 -- Sword → Gun → repeat.
-local WEAPON_DWELL_SECONDS = 2
 local WeaponOrder = {"Melee", "Blox Fruit", "Sword", "Gun"}
 local MeleeKeys = {Z=true, X=true}   -- these weapons only have 2 skills
 local function _keysForWeapon(weapon)
@@ -7490,10 +7502,10 @@ local function _hasWeaponInInventory(wname)
     end
     return false
 end
--- HARD AIM: rotate char (HRP) AND camera to face target. BF skills raycast from
--- the camera's LookVector toward mouse position, so camera alignment is what
--- actually decides if the skill hits. We also re-aim right before each press
--- so target drift during setup doesn't miss.
+-- HARD AIM: rotate char (HRP) AND camera to face target. The camera is set
+-- INSTANTLY in ONE CFrame operation — previously we did two passes with a wait
+-- in between, which made the camera "move in steps" and the first keypress
+-- fired before the camera settled, missing the target.
 local function _aimAt(hrp)
     if not hrp then return end
     local _, myR = getChar()
@@ -7505,9 +7517,6 @@ local function _aimAt(hrp)
     end
     local cam = workspace.CurrentCamera
     if cam and myR then
-        -- Place camera BEHIND char looking at target so BF's skill-fire
-        -- uses a clean trajectory. BF projects from camera -> cursor; if the
-        -- camera is pointed at the enemy, the shot aligns with them.
         pcall(function()
             local behind = myR.Position - (tgtPos - myR.Position).Unit * 15
                              + Vector3.new(0, 5, 0)
@@ -7515,19 +7524,19 @@ local function _aimAt(hrp)
         end)
     end
 end
--- Press one key for the given weapon, aim at target, mark hit-type.
+-- Press one key for the given weapon. SINGLE aim call (instant camera snap)
+-- then immediate press — no "settle" wait that caused the step-camera + miss.
 local function _bountyPressKey(target, weapon, keyName)
     local hrp = target.Character and target.Character:FindFirstChild("HumanoidRootPart")
     if not hrp then return end
     _aimAt(hrp)
-    task.wait(0.04)
-    _aimAt(hrp)
     local k = KeyEnum[keyName]
     if not k then return end
     BDBG("press %s (weapon=%s target=%s)", keyName, weapon, target.Name)
+    local holdMs = S.BountyKeyHold or 60
     pcall(function()
         VIM:SendKeyEvent(true, k, false, game)
-        task.wait(0.12)
+        task.wait(holdMs / 1000)
         VIM:SendKeyEvent(false, k, false, game)
     end)
     _markHitType(target.UserId, weapon)
@@ -7548,8 +7557,9 @@ local function bountySkillRotate(target)
         BountyState._cycleState = cs
     end
     local now = tick()
-    -- Weapon switch when dwell elapsed
-    if now - cs.wStart >= WEAPON_DWELL_SECONDS then
+    -- Weapon switch when dwell elapsed (user-tunable via slider)
+    local dwell = S.BountyWeaponDwell or 2
+    if now - cs.wStart >= dwell then
         cs.wIdx = (cs.wIdx % #WeaponOrder) + 1
         cs.wStart = now
         cs.keysFired = {}
@@ -7630,27 +7640,37 @@ local function _bountyHoverTo(hoverPos, lookAtPos)
     local _, r, h = getChar()
     if not r then return end
     if h then pcall(function() h.PlatformStand = false end) end
-    -- Noclip while hovering so we don't get wedged behind walls.
     _noclipChar()
+    local pVal = S.BountyHoverP or 40000
     local bp = r:FindFirstChild(HOVER_BP_NAME)
     if not bp then
         bp = Instance.new("BodyPosition")
         bp.Name = HOVER_BP_NAME
-        bp.MaxForce = Vector3.new(4e5, 4e5, 4e5)
-        bp.D = 1250    -- high damping: no bouncy spring, settles cleanly
-        bp.P = 1e4
+        bp.MaxForce = Vector3.new(4e6, 4e6, 4e6)
+        bp.D = 2000
+        bp.P = pVal
         bp.Parent = r
+    else
+        bp.P = pVal
     end
     local bg = r:FindFirstChild(HOVER_BG_NAME)
     if not bg then
         bg = Instance.new("BodyGyro")
         bg.Name = HOVER_BG_NAME
-        bg.MaxTorque = Vector3.new(4e5, 4e5, 4e5)
-        bg.P = 1e4
+        bg.MaxTorque = Vector3.new(4e6, 4e6, 4e6)
+        bg.P = 4e4
         bg.D = 500
         bg.Parent = r
     end
-    bp.Position = hoverPos
+    -- INITIALIZATION STEP: when the target is FAR, glide instead of warp-snap.
+    -- Step size is user-controlled via the Bounty slider.
+    local step = S.BountyInitStep or 60
+    local dist = (r.Position - hoverPos).Magnitude
+    local setPos = hoverPos
+    if dist > step then
+        setPos = r.Position + (hoverPos - r.Position).Unit * step
+    end
+    bp.Position = setPos
     if lookAtPos then
         bg.CFrame = CFrame.lookAt(r.Position, lookAtPos)
     end
