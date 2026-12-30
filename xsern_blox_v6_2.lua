@@ -6762,11 +6762,21 @@ local function isMarineTeamName(name)
     local s = tostring(name):lower()
     return s:find("marine") ~= nil
 end
+-- Team excludes ONLY when the target also has a ForceField (spawn / PvP-off).
+-- A same-team player WITHOUT a ForceField has PvP enabled (hardcore / free
+-- PvP in BF) and IS attackable. The old blanket "same team = skip" ignored
+-- those players and left bounty stuck on a dead target forever.
+local function _playerHasForceField(p)
+    local c = p.Character
+    if not c then return false end
+    return c:FindFirstChildOfClass("ForceField") ~= nil
+end
 local function teamExcludes(p)
-    -- only exclude if LP is on a Marines team AND target is on same team
     if not LP.Team or not isMarineTeamName(LP.Team.Name) then return false end
     if not p.Team then return false end
-    return LP.Team == p.Team
+    if LP.Team ~= p.Team then return false end
+    -- Same team → still attackable if they have NO ForceField (PvP on).
+    return _playerHasForceField(p)
 end
 local function playerAlive(p)
     local c = p.Character
@@ -7186,6 +7196,23 @@ end
 -- BF GetPlayerLocation remote for players outside our streaming range.
 -- Validate a specific target still meets all pick criteria. Returns (pos,hasLocal)
 -- when still valid, nil otherwise.
+-- Per-target "last-moved" tracker. A dead ragdoll stays at a fixed HRP pos
+-- while its Humanoid may still read Health>0 for a few seconds. If a target's
+-- HRP hasn't moved >1 stud in 4s, treat it as dead and break the lock.
+BountyState._lastMovedAt = BountyState._lastMovedAt or {}
+BountyState._lastPos     = BountyState._lastPos     or {}
+local function _looksRagdolled(p, pos)
+    local uid = p.UserId
+    local lastPos = BountyState._lastPos[uid]
+    local now = tick()
+    if not lastPos or (lastPos - pos).Magnitude > 1 then
+        BountyState._lastPos[uid] = pos
+        BountyState._lastMovedAt[uid] = now
+        return false
+    end
+    local age = now - (BountyState._lastMovedAt[uid] or now)
+    return age > 4
+end
 local function _targetStillValid(p)
     if not p or not p.Parent then return nil end
     if teamExcludes(p) then return nil end
@@ -7194,6 +7221,13 @@ local function _targetStillValid(p)
     local pos, hasLocal = _getPlayerPos(p)
     if not pos then return nil end
     if posInSafeZone(pos) then return nil end
+    -- Ragdoll detection: stationary HRP for >4s = dead body left behind.
+    -- Mark them as recently-dead so the lock breaks immediately.
+    if hasLocal and _looksRagdolled(p, pos) then
+        _markDead(p.UserId)
+        BDBG("ragdoll-detect: %s stationary >4s, marked dead", p.Name)
+        return nil
+    end
     return pos, hasLocal
 end
 local function nearestBountyTarget()
@@ -7696,9 +7730,7 @@ local function _bountyHoverTo(hoverPos, lookAtPos)
     _hoverTweenTarget = hoverPos
     _hoverTween:Play()
 end
--- STATIC HOLD for retreat: snap each tick + zero velocity. Blocks gravity
--- entirely so the char doesn't bounce down → up → down. Caller must invoke
--- this at ≥10Hz for a steady visual hold.
+-- STATIC HOLD for retreat / close-hover. Snap + zero velocity each call.
 local function _bountyHoldStatic(cf)
     local _, r, h = getChar()
     if not r then return end
@@ -7713,7 +7745,60 @@ local function _bountyHoldStatic(cf)
         r.AssemblyAngularVelocity = Vector3.zero
     end)
 end
-BountyState._hoverStop = _bountyHoverStop  -- expose for external cleanup
+-- 60Hz STEADY-HOLD via Heartbeat. The 100ms loop tick was too slow for a
+-- stationary hover — gravity pulled the char down by ~1-2 studs between
+-- ticks, which is exactly the "pingpong binnen inPos" the logs show.
+-- When a hover target is set, Heartbeat snaps HRP to it every frame.
+BountyState._holdTarget = nil   -- {pos=Vector3, look=Vector3} or nil
+local _steadyConn = nil
+local function _startSteadyHold()
+    if _steadyConn then return end
+    _steadyConn = RunService.Heartbeat:Connect(function()
+        local tgt = BountyState._holdTarget
+        if not tgt then return end
+        local _, r, h = getChar()
+        if not r then return end
+        local pos = tgt.pos
+        local look = tgt.look
+        local dist = (r.Position - pos).Magnitude
+        -- Only snap when we're already close (<4 studs). Far-away stays on
+        -- the travel tween, otherwise we'd teleport instead of slide in.
+        if dist > 4 then return end
+        if _hoverTween then
+            pcall(function() _hoverTween:Cancel() end)
+            _hoverTween = nil
+        end
+        local cf
+        if look then
+            cf = CFrame.lookAt(pos, look)
+        else
+            cf = CFrame.new(pos) * (r.CFrame - r.CFrame.Position)
+        end
+        pcall(function()
+            r.CFrame = cf
+            r.AssemblyLinearVelocity = Vector3.zero
+            r.AssemblyAngularVelocity = Vector3.zero
+        end)
+    end)
+end
+local function _stopSteadyHold()
+    BountyState._holdTarget = nil
+    if _steadyConn then
+        pcall(function() _steadyConn:Disconnect() end)
+        _steadyConn = nil
+    end
+end
+BountyState._hoverStop = function()
+    _stopSteadyHold()
+    _bountyHoverStop()
+end
+BountyState._setHoldTarget = function(pos, look)
+    BountyState._holdTarget = {pos = pos, look = look}
+    _startSteadyHold()
+end
+BountyState._clearHoldTarget = function()
+    BountyState._holdTarget = nil
+end
 -- RETREAT ANCHOR: relative to ENEMY position, not absolute. Static Y+500
 -- had a fatal flaw: the enemy could fly up with V3/Dragon/Fruit and reach us
 -- from above during retreat. By anchoring N studs above the enemy's CURRENT
@@ -7797,7 +7882,7 @@ trackThread(task.spawn(function()
             BountyState.chase = {}
             BountyState._lastTweenTo = nil
             pcall(stopTween)
-            pcall(_bountyHoverStop)  -- destroys BV + BG + unsets PlatformStand
+            pcall(BountyState._hoverStop)  -- destroys BV + BG + unsets PlatformStand
             dbg("bounty", "disabled -> hover physics removed, char fully released", true)
         end
         if F.AutoBounty and alive() then
@@ -7815,7 +7900,7 @@ trackThread(task.spawn(function()
                 pcall(stopTween)
                 -- Tear down the attack BP/BG so retreat builds a fresh one pointed
                 -- at the retreat anchor. Prevents "two hover forces fighting".
-                pcall(_bountyHoverStop)
+                pcall(BountyState._hoverStop)
                 BDBG("RETREAT START: hpPct=%.1f threshold=%d", hpPct, S.BountyRetreatHP or 35)
                 dbg("bounty", ("RETREAT: hp %.0f%% <= %d%%"):format(hpPct, S.BountyRetreatHP or 35), true)
                 notify("Bounty", ("Retreating (%.0f%% HP)"):format(hpPct), 3)
@@ -7827,25 +7912,22 @@ trackThread(task.spawn(function()
                 pcall(stopTween)
                 -- Tear down the retreat BP so next tick builds a fresh one
                 -- aimed at the target. Prevents "two anchors fighting".
-                pcall(_bountyHoverStop)
+                pcall(BountyState._hoverStop)
                 BDBG("RE-ENGAGE: hpPct=%.1f threshold=%d", hpPct, S.BountyEngageHP or 60)
                 dbg("bounty", ("RE-ENGAGE: hp %.0f%% >= %d%%"):format(hpPct, S.BountyEngageHP or 60), true)
                 notify("Bounty", ("Re-engaging (%.0f%% HP)"):format(hpPct), 3)
             end
             if BountyState.retreating then
-                -- STATIC HOLD above the enemy. Snap each tick + zero velocity
-                -- so gravity can't pull us down between frames. 10Hz tick so
-                -- the hold looks steady, not bouncy.
+                -- Retreat: 60Hz Heartbeat holds us AT the anchor, gravity-proof.
+                -- Loop just updates the anchor pos; actual hold runs continuously.
                 local rp = retreatPos()
                 if r and rp then
                     local dist = (r.Position - rp).Magnitude
                     if dist > 60 then
-                        -- Far from retreat anchor → use travel tween to get there fast
+                        BountyState._clearHoldTarget()   -- travel phase, let tween drive
                         _bountyHoverTo(rp, nil)
                     else
-                        -- Close enough → static hold (gravity-proof)
-                        local keepYaw = r.CFrame - r.CFrame.Position
-                        _bountyHoldStatic(CFrame.new(rp) * keepYaw)
+                        BountyState._setHoldTarget(rp, nil)   -- 60Hz static hold
                     end
                 end
                 task.wait(0.1)
@@ -7902,12 +7984,17 @@ trackThread(task.spawn(function()
                         if anchorPos and r then
                             local hoverPos = anchorPos + Vector3.new(0, S.BountyHoverHeight or 20, 0)
                             local toHover = (r.Position - hoverPos).Magnitude
-                            -- inPos widened to 35 so attacks start firing before we're
-                            -- perfectly glued; the hold-snap keeps us close anyway.
-                            local inPosition = toHover <= 35
+                            -- Tight inPos: with 60Hz Heartbeat snap, we glue to
+                            -- hoverPos within 1 frame once we're close. 15 studs
+                            -- is a safe engage threshold.
+                            local inPosition = toHover <= 15
                             BDBG("hover: toHover=%.1f inPos=%s",
                                 toHover, tostring(inPosition))
-                            -- BodyPosition + BodyGyro + noclip. Steady. No PlatformStand.
+                            -- Set the 60Hz steady-hold target so Heartbeat snaps us
+                            -- exactly above the enemy with aim-rotation baked in.
+                            -- Parallel: run a tween for the APPROACH; Heartbeat
+                            -- only engages when we're inside 4 studs.
+                            BountyState._setHoldTarget(hoverPos, thrp and thrp.Position or anchorPos)
                             _bountyHoverTo(hoverPos, thrp and thrp.Position or anchorPos)
                             if inPosition and thrp then
                                 local lpSZ = lpInSafeZone()
@@ -7916,7 +8003,7 @@ trackThread(task.spawn(function()
                                     tostring(inPosition), tostring(lpSZ), tostring(tgtSZ))
                                 if lpSZ then
                                     BDBG("ATTACK SUPPRESSED: LP in safe zone -> releasing char")
-                                    pcall(_bountyHoverStop)
+                                    pcall(BountyState._hoverStop)
                                     if (BountyState._szLog or 0) + 5 < tick() then
                                         BountyState._szLog = tick()
                                         dbg("bounty", "LP in safe zone — attacks suppressed", true)
@@ -7988,7 +8075,7 @@ trackThread(task.spawn(function()
                     -- FULL HOVER RELEASE while idle: tear down BodyVelocity/BodyGyro
                     -- so manual play works. User's complaint: "na bounty voelt
                     -- alles als level 1" — this is the fix.
-                    pcall(_bountyHoverStop)
+                    pcall(BountyState._hoverStop)
                     task.wait(1)
                 end
             end
